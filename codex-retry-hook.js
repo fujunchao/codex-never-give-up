@@ -60,8 +60,8 @@
   // responseTooManyFailedAttempts（Codex 自己退避重試到超過上限的終態，例如
   // 「exceeded retry limit, last status: 429 Too Many Requests」），舊版表沒有它，
   // 於是 429 只記一行「未分類，不動作」——工具就在最該出手的地方靜默失效。
-  // 当前覆盖 26.1111 内置 0.169.0-alpha.11.1 导出协议的 23 个显式变体，
-  // 并保留旧版 bioPolicy / invalidPrompt / interrupted，合计 26 个。
+  // 当前覆盖 26.1212 内置 0.178.0-alpha.5 导出协议的 28 个显式变体，
+  // 并保留旧版 invalidPrompt / interrupted，合计 30 个。
   // test-protocol.cjs 用真实协议样本核对，避免只比较两张自己维护的表。
   // wire 上是 camelCase（rollout 裡才是 snake_case）。新增變體時三處要一起改：
   // 這張表、ALL_ERROR_VARIANTS、test-hook.cjs 的終態清單。
@@ -92,6 +92,10 @@
     contextWindowExceeded: { retry: false, note: "context 爆了，重試無用" },
     sessionBudgetExceeded: { retry: false, note: "本次會話的預算用完，等新會話" },
     usageLimitExceeded: { retry: false, note: "配額用完，等重置才有用" },
+    apiKeySpendLimitExceeded: { retry: false, note: "API key 支出上限已達，不自動重試" },
+    projectSpendLimitExceeded: { retry: false, note: "Project 支出上限已達，不自動重試" },
+    organizationSpendLimitExceeded: { retry: false, note: "Organization 支出上限已達，不自動重試" },
+    gatewaySpendLimitExceeded: { retry: false, note: "Gateway 支出上限已達，不自動重試" },
     modelNotFound: { retry: false, note: "模型不存在或沒權限，要改設定" },
     policyCapacityUnavailable: { retry: false, note: "帳號層級的政策容量不足" },
     inferenceHookDenied: { retry: false, note: "工作区推理 hook 明确拒绝请求" },
@@ -113,6 +117,10 @@
     "contextWindowExceeded",
     "sessionBudgetExceeded",
     "usageLimitExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
+    "gatewaySpendLimitExceeded",
     "rateLimitExceeded",
     "flexUnavailable",
     "serverOverloaded",
@@ -301,7 +309,7 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-11-15.codex-26.1111-v1";
+  const HOOK_VERSION = "2026-12-17.codex-26.1212-v1";
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
   // 26.1106 的宿主会把大消息拆成 token 分片，window message 不再总是完整信封。

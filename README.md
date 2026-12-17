@@ -10,15 +10,16 @@
 
 ## 当前版本兼容性
 
-`v1.5.0` 已适配 Windows Codex `26.1111.21308`（MSIX `26.1111.2228.0`，
-内置 CLI `0.169.0-alpha.11.1`）。主注入方案仍然适用：新版在不带 `Retry-After`
-的 HTTP 429 场景下仍只请求一次后失败，即使原生重试上限设为 50 也一样。
+`v1.6.0` 已适配 Windows Codex MSIX `26.1212.5555.0`，内置 CLI 为
+`0.178.0-alpha.5`。当前协议中的 28 个错误均有显式分类。新版在不带 `Retry-After`
+的 HTTP 429 场景下仍可能结束回合，本工具继续接手 app-server 已明确放弃的可重试错误。
 
-本版补齐三个新增错误分类、修复旧脚本升级与新窗口注入，并恢复备用 ASAR 补丁的新版识别。
-当前脚本版本为 `2026-11-15.codex-26.1111-v1`，有 26 个 IPC 分类和 17 条 CFG 规则。
-详见[兼容性报告](docs/compatibility-26.1111.21308.md)和[发布说明](docs/releases/v1.5.0.md)。
+本版补齐四种支出上限错误分类，并检查调试端口所属进程的安装路径。GUI 会提示旧版实例，
+CLI 可用 `--force` 关闭旧进程后启动当前注册版本。脚本版本为
+`2026-12-17.codex-26.1212-v1`，包含 30 个 IPC 分类和 17 条 CFG 规则。
+详见[兼容性报告](docs/compatibility-26.1212.5555.0.md)和[发布说明](docs/releases/v1.6.0.md)。
 
-Windows 用户可直接下载 [v1.5.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.5.0/codex-never-give-up.exe)。
+Windows 用户可直接下载 [v1.6.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.6.0/codex-never-give-up.exe)。
 替换旧 EXE 后点击“重新注入”；源码更新不会自动改变旧 EXE 内嵌的脚本。
 已有调试端口时，源码用户也可运行 `python tools/hotswap.py` 热换，无需重启 Codex。
 
@@ -49,7 +50,7 @@ renderer bundle 里仍保留 `[10, 30, 120, 300]` 倒计时表，压缩后的变
 
 | 層 | 做什麼 |
 |---|---|
-| 偵測 | 监听 app-server IPC，用 `codexErrorInfo` + `willRetry:false` 判断（当前协议 23 个错误及 3 个旧版错误全部分类，未知类型看消息） |
+| 偵測 | 监听 app-server IPC，用 `codexErrorInfo` + `willRetry:false` 判断（当前协议 28 个错误及 2 个旧版错误全部分类，未知类型看消息） |
 | 當前對話 | 立刻觸發 app 自己的重試按鈕（走官方路徑，最保險） |
 | 背景對話 | 直接送 `turn/start` RPC，不碰 DOM、不切畫面、不影響顯示 |
 
@@ -195,7 +196,7 @@ Codex 自己发送；乱序、不完整、超限及过期的数据会丢弃。�
 `node test-runtime.cjs` 会隔离回放这条真实令牌限流错误，覆盖完整自动重试路径，
 并检查旧版完整消息、分片通知、子代理及配额错误。构建 EXE 前也运行此测试。
 这项修复首次随 v1.4.0 发布；当前请用 `__codexRetryHook.version` 确认脚本为
-`2026-11-15.codex-26.1111-v1`。
+`2026-12-17.codex-26.1212-v1`。
 已经运行的旧 EXE 包含旧脚本，需要使用重新构建的 EXE；更新仓库源码不会改变旧 EXE。
 
 ### 分類靠 i18n key，不靠按鈕文字
@@ -271,11 +272,25 @@ exceeded retry limit, last status: 429 Too Many Requests
 Flex 资源不足的语义参考官方 [Flex processing](https://developers.openai.com/api/docs/guides/flex-processing)。
 
 `test-protocol.cjs` 会读取本机内置 Codex 导出的真实 `ErrorNotification.json` 样本，
-确认当前 23 个错误全部分类，并保留 `bioPolicy`、`invalidPrompt`、`interrupted` 三个旧版变体。
+确认当前协议中的错误全部分类，并保留旧版变体。
 以后更新 Codex 时可传入新导出的协议文件重新检查，避免只比较自己维护的分类表。
 
 GUI、CLI 和热换工具共用版本校验；页面重载时，最新版注册脚本会停止并替换旧实例。
 停止后的排队重试与模板恢复不会再发送回合。
+
+### 26.1212：支出上限分类与旧版进程保护
+
+新版协议新增 `apiKeySpendLimitExceeded`、`projectSpendLimitExceeded`、
+`organizationSpendLimitExceeded` 和 `gatewaySpendLimitExceeded`。它们明确不自动重试，
+避免未知错误的文本判断将支出上限误判为暂时性限流。
+
+GUI 与 CLI 会查询 9333 端口监听进程的可执行文件路径，并与当前注册的 Codex 安装路径比较。
+端口仍连接旧版进程或无法确认所属进程时，GUI 会停止注入并提示退出旧窗口。CLI 可用
+`--force` 关闭旧版进程并通过当前 AppX 注册信息重新启动。GUI 会定期刷新安装路径，
+减少跨版本更新后显示旧路径的情况。
+CLI `--watch`、GUI 自动补注入和 `tools/hotswap.py` 也会核对调试端口归属；检测到进程切换
+或无法确认时，持续监听会停止，热换会拒绝注入。
+GUI 只把已注册 AppX 包的安装路径作为版本基准，包信息查询失败时会停止注入。
 
 ### Codex 自己對「裸 429」是零重試（26.1103 實測）
 

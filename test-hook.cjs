@@ -114,6 +114,14 @@ console.log('ok  (whitelist / infinite cap / finite cap / cooldown / idle-reset)
     assert.ok(!(`ipc:${v}` in CFG), `${v} 不該有背景重送設定`);
   }
 
+  // 26.1212：支出上限属于终态错误，即使通知文字带有 429 也不能重送。
+  for (const v of ['apiKeySpendLimitExceeded', 'projectSpendLimitExceeded',
+                   'organizationSpendLimitExceeded', 'gatewaySpendLimitExceeded']) {
+    assert.strictEqual(decideRetry(IPC_CFG[v], v, { msg: '429 spend limit reached' }).retry,
+                       false, `${v} 不应因错误文本中的 429 而重试`);
+    assert.ok(!(`ipc:${v}` in CFG), `${v} 不应配置背景重送`);
+  }
+
   console.log('ok  (429 終態 responseTooManyFailedAttempts 可重試且無上限；全表無漏、無錯字、永久性維持不重試)');
 }
 

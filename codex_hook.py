@@ -1,7 +1,52 @@
 """GUI、命令行与热换工具共用的注入和版本校验。"""
 import asyncio
 import json
+import os
 import re
+import subprocess
+
+
+def debug_owner_status(owner_paths, current_exe):
+    """判断调试端口所属进程是否来自当前注册的 Codex 安装。"""
+    if not current_exe or not owner_paths:
+        return "unknown"
+
+    def normalized(path):
+        return os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(path))))
+
+    expected = normalized(current_exe)
+    owners = {normalized(path) for path in owner_paths if path}
+    if not owners:
+        return "unknown"
+    return "current" if owners == {expected} else "stale"
+
+
+def debug_port_owner_paths(port):
+    """读取监听调试端口的进程可执行文件路径，查询失败时返回空列表。"""
+    port = int(port)
+    if not 1 <= port <= 65535:
+        raise ValueError("调试端口必须在 1 到 65535 之间")
+    command = (
+        f"$owners = @(Get-NetTCPConnection -State Listen -LocalPort {port} "
+        "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); "
+        "foreach ($ownerId in $owners) { "
+        "$proc = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $ownerId) "
+        "-ErrorAction SilentlyContinue; "
+        "if ($proc -and $proc.ExecutablePath) { $proc.ExecutablePath } }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=0x08000000,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
 def hook_version(source):

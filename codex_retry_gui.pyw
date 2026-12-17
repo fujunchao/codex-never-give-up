@@ -6,10 +6,12 @@
 """
 import asyncio, json, os, queue, subprocess, sys, threading, time
 import urllib.request
-from codex_hook import hook_version, install_hook
+from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook
 
 PORT = 9333
 POLL_MS = 400
+INSTALL_CHECK_SECONDS = 30
+DEBUG_OWNER_CHECK_SECONDS = 15
 NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW，不讓 powershell 閃黑框
 
 # CODEX 路徑狀態
@@ -89,18 +91,11 @@ def launch_codex(port):
 def find_codex():
     """回傳 ChatGPT.exe 的完整路徑，找不到回 None。"""
     loc = ps("(Get-AppxPackage -Name 'OpenAI.Codex').InstallLocation")
-    if loc:
-        p = os.path.join(loc, 'app', 'ChatGPT.exe')
-        if os.path.exists(p):
-            return p
-    # MSIX 查詢失敗時的退路：直接掃 WindowsApps
-    guess = ps(r"(Get-ChildItem 'C:\Program Files\WindowsApps' -Filter 'OpenAI.Codex*' "
-               r"-Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | "
-               r"Select-Object -First 1).FullName")
-    if guess:
-        p = os.path.join(guess, 'app', 'ChatGPT.exe')
-        if os.path.exists(p):
-            return p
+    if not loc:
+        return None
+    p = os.path.join(loc, 'app', 'ChatGPT.exe')
+    if os.path.exists(p):
+        return p
     return None
 
 
@@ -149,6 +144,10 @@ class Worker(threading.Thread):
         self.cmd = queue.Queue()
         self.injected = set()
         self.exe = None
+        self.last_install_check = 0.0
+        self.last_debug_check = 0.0
+        self.debug_status = 'unknown'
+        self.debug_owner_paths = []
         self.path_state = P_SEARCH
         # 累計點擊要單調遞增：hook 的 stats 會因為閒置歸零，不能拿來加總。
         # 改成數 log 裡不重複的 click 行。
@@ -163,6 +162,49 @@ class Worker(threading.Thread):
             self.path_state = state
             self.say('path', state=state, path=path or self.exe or '')
 
+    async def refresh_install_path(self, force=False):
+        now = time.monotonic()
+        if not force and now - self.last_install_check < INSTALL_CHECK_SECONDS:
+            return self.exe
+        self.last_install_check = now
+        loop = asyncio.get_running_loop()
+        current = await loop.run_in_executor(None, find_codex)
+        if current != self.exe:
+            previous = self.exe
+            self.exe = current
+            self.last_debug_check = 0.0
+            self.path_state = P_SEARCH
+            self.set_path(P_FOUND if current else P_MISSING, current or '')
+            if current:
+                self.say('log', line=f'Codex 安装路径已刷新：{current}')
+            elif previous:
+                self.say('log', line='未找到已注册的 Codex 安装')
+        return self.exe
+
+    async def inspect_debug_owner(self, force=False):
+        if force:
+            await self.refresh_install_path(force=True)
+        now = time.monotonic()
+        if not force and now - self.last_debug_check < DEBUG_OWNER_CHECK_SECONDS:
+            return self.debug_status
+        loop = asyncio.get_running_loop()
+        try:
+            self.debug_owner_paths = await loop.run_in_executor(
+                None, debug_port_owner_paths, PORT)
+        except Exception as e:
+            self.debug_owner_paths = []
+            self.say('log', line=f'无法读取调试端口进程：{e}')
+        self.debug_status = debug_owner_status(self.debug_owner_paths, self.exe)
+        self.last_debug_check = time.monotonic()
+        return self.debug_status
+
+    def debug_owner_message(self):
+        if self.debug_status == 'stale':
+            owner = ', '.join(self.debug_owner_paths) or '未知进程'
+            return (f'调试端口仍连接旧版 Codex。请完全退出旧窗口后再注入。'
+                    f'当前版本路径：{self.exe}；旧进程路径：{owner}')
+        return ('无法确认调试端口所属的 Codex 版本。为避免注入到旧窗口，请完全退出 Codex 后重试。')
+
     def run(self):
         asyncio.run(self.loop())
 
@@ -170,6 +212,7 @@ class Worker(threading.Thread):
         import aiohttp
         self.say('path', state=P_SEARCH, path='')
         self.exe = await asyncio.get_running_loop().run_in_executor(None, find_codex)
+        self.last_install_check = time.monotonic()
         if self.exe:
             self.path_state = P_SEARCH          # 讓 set_path 一定會發出通知
             self.set_path(P_FOUND, self.exe)
@@ -205,6 +248,7 @@ class Worker(threading.Thread):
                 await asyncio.sleep(2)
 
     async def do_poll(self, s):
+        await self.refresh_install_path()
         tg = page_targets()
         if not tg:
             self.say('state', state='off',
@@ -212,12 +256,19 @@ class Worker(threading.Thread):
             if self.exe:
                 self.set_path(P_FOUND, self.exe)
             return
+        unseen_targets = [t for t in tg if t['id'] not in self.injected]
+        if await self.inspect_debug_owner(force=bool(unseen_targets)) != 'current':
+            self.say('state', state='outdated', msg=self.debug_owner_message())
+            return
         # 用户已启动注入后，即使原窗口关闭，也要给所有新窗口补上脚本。
         if self.injected:
             src = hook_src()
             self.expected_version = hook_version(src)
             for t in [t for t in tg if t['id'] not in self.injected]:
                 try:
+                    if await self.inspect_debug_owner(force=True) != 'current':
+                        self.say('state', state='outdated', msg=self.debug_owner_message())
+                        return
                     if await cdp_install(s, t, src, force=False):
                         self.injected.add(t['id'])
                         self.say('log', line='新窗口已补上当前版本脚本')
@@ -230,6 +281,9 @@ class Worker(threading.Thread):
                 v = await cdp_eval(s, t, STATS_EXPR)
                 if not v and t['id'] in self.injected:
                     # 页面重载后实例可能尚未恢复，同一窗口也需要补注入。
+                    if await self.inspect_debug_owner(force=True) != 'current':
+                        self.say('state', state='outdated', msg=self.debug_owner_message())
+                        return
                     await cdp_install(s, t, hook_src(), force=False)
                     v = await cdp_eval(s, t, STATS_EXPR)
             except Exception:
@@ -241,6 +295,9 @@ class Worker(threading.Thread):
                 # 尚未点击注入时只提示；已管理的窗口可自动恢复到当前版本。
                 if t['id'] in self.injected:
                     try:
+                        if await self.inspect_debug_owner(force=True) != 'current':
+                            self.say('state', state='outdated', msg=self.debug_owner_message())
+                            return
                         await cdp_install(s, t, hook_src(), force=False)
                         d = json.loads(await cdp_eval(s, t, STATS_EXPR))
                     except Exception:
@@ -270,13 +327,22 @@ class Worker(threading.Thread):
                  clicks=len(self.seen_clicks), log=lines, version=self.expected_version)
 
     async def do_inject(self, s):
+        await self.refresh_install_path(force=True)
+        if not self.exe:
+            self.say('state', state='error', msg='找不到当前注册的 Codex 安装')
+            return
         try:
             src = hook_src()
             self.expected_version = hook_version(src)
         except Exception as e:
             return self.say('state', state='error', msg=str(e))
 
-        if not page_targets():
+        targets = page_targets()
+        if targets:
+            if await self.inspect_debug_owner(force=True) != 'current':
+                self.say('state', state='outdated', msg=self.debug_owner_message())
+                return
+        else:
             pids = live_pids()
             if pids:
                 self.say('state', state='busy', msg=f'關閉 Codex（{len(pids)} 個處理程序）…')
@@ -303,9 +369,16 @@ class Worker(threading.Thread):
                 return self.say('state', state='error',
                                 msg=f'等不到 debug port {PORT}')
 
+            if await self.inspect_debug_owner(force=True) != 'current':
+                self.say('state', state='outdated', msg=self.debug_owner_message())
+                return self.say('log', line='启动后的调试端口版本校验失败，已停止注入')
+
         self.say('state', state='busy', msg='注入中…')
         ok = 0
         for t in page_targets():
+            if await self.inspect_debug_owner(force=True) != 'current':
+                self.say('state', state='outdated', msg=self.debug_owner_message())
+                return
             try:
                 if await cdp_install(s, t, src):
                     ok += 1

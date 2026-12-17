@@ -17,7 +17,7 @@
 import asyncio, json, pathlib, subprocess, sys, time, urllib.error, urllib.request
 
 import aiohttp
-from codex_hook import hook_version, install_hook
+from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook
 
 HOOK = pathlib.Path(__file__).with_name('codex-retry-hook.js')
 PORT = 9333
@@ -111,6 +111,18 @@ async def run():
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         targets = []
 
+    if targets:
+        owners = debug_port_owner_paths(PORT)
+        owner_status = debug_owner_status(owners, exe)
+        if owner_status != 'current':
+            if not FORCE:
+                if owner_status == 'stale':
+                    detail = f'调试端口属于旧版 Codex：{", ".join(owners)}'
+                else:
+                    detail = '无法确认调试端口所属进程的 Codex 版本'
+                sys.exit(f'{detail}。请关闭旧版后重试，或使用 --force 关闭并启动当前版本。')
+            targets = []
+
     if not targets:
         pids = live_pids()
         if pids:
@@ -125,6 +137,8 @@ async def run():
                 if not live_pids():
                     break
                 time.sleep(0.5)
+            if live_pids():
+                sys.exit('无法关闭所有 Codex 进程，已停止启动以免复用旧版本。')
 
         print(f'啟動 {exe.name} --remote-debugging-port={PORT}（AppX）')
         pid = launch_codex(PORT)
@@ -143,11 +157,20 @@ async def run():
         if not targets:
             sys.exit(f'等不到 debug port {PORT} 上的頁面 — 這個版本可能不吃這個參數。')
 
+        exe = app_exe()
+        owners = debug_port_owner_paths(PORT)
+        if debug_owner_status(owners, exe) != 'current':
+            sys.exit('启动后的 Codex 进程与当前注册版本不一致，已停止注入。')
+
     print(f'找到 {len(targets)} 個頁面')
     async with aiohttp.ClientSession() as session:
         seen, failed = set(), 0
         for t in targets:
             try:
+                current_exe = app_exe()
+                owners = debug_port_owner_paths(PORT)
+                if debug_owner_status(owners, current_exe) != 'current':
+                    sys.exit('注入前的 Codex 进程版本核对失败，已停止注入。')
                 print('  ' + await inject_into(session, t, src))
                 seen.add(t['id'])
             except Exception as e:
@@ -164,7 +187,15 @@ async def run():
                                if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
                     for t in current:
                         if t['id'] not in seen:
+                            current_exe = app_exe()
+                            owners = debug_port_owner_paths(PORT)
+                            if debug_owner_status(owners, current_exe) != 'current':
+                                print('调试端口对应的 Codex 已变化或无法确认版本，停止监听并拒绝注入。')
+                                return
                             try:
+                                if debug_owner_status(debug_port_owner_paths(PORT), app_exe()) != 'current':
+                                    print('注入前的 Codex 进程版本核对失败，停止监听。')
+                                    return
                                 print('  ' + await inject_into(session, t, src, force=False))
                                 seen.add(t['id'])
                             except Exception as e:
