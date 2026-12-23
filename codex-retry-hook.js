@@ -309,7 +309,7 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-12-17.codex-26.1212-v1";
+  const HOOK_VERSION = "2026-12-22.codex-26.1215-v1";
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
   // 26.1106 的宿主会把大消息拆成 token 分片，window message 不再总是完整信封。
@@ -400,8 +400,26 @@
             const target = state.stringTarget;
             state.stringChunks = null;
             state.stringTarget = null;
+            // 当前 Codex 26.1215 宿主可给长字符串分配 ID，后续用 string-ref 引用。
+            // 只允许字符串值注册 ID，避免 key/value 状态混淆。
+            if (token.id !== undefined) {
+              if (target !== "value" || !Number.isSafeInteger(token.id) || token.id < 0)
+                throw new Error("无效的字符串引用 ID");
+              state.stringsById = state.stringsById || new Map();
+              if (state.stringsById.has(token.id)) throw new Error("字符串引用 ID 重复");
+              if (state.stringsById.size >= 100_000) throw new Error("字符串引用数量超过上限");
+              state.stringsById.set(token.id, value);
+            }
             if (target === "key") setKey(state, value);
             else saveValue(state, value);
+            break;
+          }
+          case "string-ref": {
+            if (state.stringChunks !== null) throw new Error("字符串分片尚未结束");
+            if (!Number.isSafeInteger(token.id) || token.id < 0 ||
+                !state.stringsById || !state.stringsById.has(token.id))
+              throw new Error("字符串引用无效或尚未定义");
+            saveValue(state, state.stringsById.get(token.id));
             break;
           }
           default:
@@ -423,7 +441,7 @@
           transfers.clear();
           transfers.set(transferId, {
             nextSequence: sequence + 1, at: now(), root: UNSET,
-            stack: [], stringChunks: null, stringTarget: null, size: 0,
+            stack: [], stringChunks: null, stringTarget: null, stringsById: null, size: 0,
           });
           return null;
         }

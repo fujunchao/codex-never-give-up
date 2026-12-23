@@ -10,16 +10,18 @@
 
 ## 当前版本兼容性
 
-`v1.6.0` 已适配 Windows Codex MSIX `26.1212.5555.0`，内置 CLI 为
-`0.178.0-alpha.5`。当前协议中的 28 个错误均有显式分类。新版在不带 `Retry-After`
+`v1.7.0` 发布版已适配 Windows Codex MSIX `26.1215.9514.0`，内置 CLI 为
+`0.179.0`。
+当前协议中的 28 个错误均有显式分类。新版在不带 `Retry-After`
 的 HTTP 429 场景下仍可能结束回合，本工具继续接手 app-server 已明确放弃的可重试错误。
 
-本版补齐四种支出上限错误分类，并检查调试端口所属进程的安装路径。GUI 会提示旧版实例，
-CLI 可用 `--force` 关闭旧进程后启动当前注册版本。脚本版本为
-`2026-12-17.codex-26.1212-v1`，包含 30 个 IPC 分类和 17 条 CFG 规则。
-详见[兼容性报告](docs/compatibility-26.1212.5555.0.md)和[发布说明](docs/releases/v1.6.0.md)。
+v1.6.0 补齐四种支出上限错误分类，并检查调试端口所属进程的安装路径。GUI 会提示旧版实例，
+CLI 可用 `--force` 关闭旧进程后启动当前注册版本。本版修复 26.1215 的分片字符串引用。脚本版本为
+`2026-12-22.codex-26.1215-v1`，包含 30 个 IPC 分类和 17 条 CFG 规则。
+详见[26.1212 兼容性报告](docs/compatibility-26.1212.5555.0.md)、
+[26.1215 修复报告](docs/compatibility-26.1215.9514.0.md)和[发布说明](docs/releases/v1.7.0.md)。
 
-Windows 用户可直接下载 [v1.6.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.6.0/codex-never-give-up.exe)。
+Windows 用户可直接下载 [v1.7.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.7.0/codex-never-give-up.exe)。
 替换旧 EXE 后点击“重新注入”；源码更新不会自动改变旧 EXE 内嵌的脚本。
 已有调试端口时，源码用户也可运行 `python tools/hotswap.py` 热换，无需重启 Codex。
 
@@ -196,7 +198,7 @@ Codex 自己发送；乱序、不完整、超限及过期的数据会丢弃。�
 `node test-runtime.cjs` 会隔离回放这条真实令牌限流错误，覆盖完整自动重试路径，
 并检查旧版完整消息、分片通知、子代理及配额错误。构建 EXE 前也运行此测试。
 这项修复首次随 v1.4.0 发布；当前请用 `__codexRetryHook.version` 确认脚本为
-`2026-12-17.codex-26.1212-v1`。
+`2026-12-22.codex-26.1215-v1`。
 已经运行的旧 EXE 包含旧脚本，需要使用重新构建的 EXE；更新仓库源码不会改变旧 EXE。
 
 ### 分類靠 i18n key，不靠按鈕文字
@@ -291,6 +293,18 @@ GUI 与 CLI 会查询 9333 端口监听进程的可执行文件路径，并与�
 CLI `--watch`、GUI 自动补注入和 `tools/hotswap.py` 也会核对调试端口归属；检测到进程切换
 或无法确认时，持续监听会停止，热换会拒绝注入。
 GUI 只把已注册 AppX 包的安装路径作为版本基准，包信息查询失败时会停止注入。
+
+### 26.1215：支持分片长字符串引用
+
+本机 Codex `26.1215.9514.0` 的宿主分片解码器支持在 `string-end` 中注册字符串 ID，
+并用 `string-ref` 重复引用此前的字符串。旧 hook 会把这类 token 当成未知类型丢弃整条 RPC
+响应，随后 `thread/read` 在 RPC 层超时。若该会话没有已缓存模板，重试流程便无法恢复设置，也不会
+发送重试请求。
+
+现在解码器会校验并展开字符串引用。`node test-runtime.cjs` 会在模拟的 `thread/read`
+响应中实际发送 `string-ref`，并验证 429 错误仍可自动发起一次保留原模型与协作模式的重试。
+本机这次失败的 RPC 分片没有留存，因此这项协议差异是目前最有力的根因解释，尚不能证明那条
+具体响应一定包含 `string-ref`。
 
 ### Codex 自己對「裸 429」是零重試（26.1103 實測）
 

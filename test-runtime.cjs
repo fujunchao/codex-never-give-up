@@ -15,14 +15,23 @@ const SETTINGS = {
 };
 const ROLLOUT = JSON.stringify({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: SETTINGS } });
 
-function chunkMessage(message, transferId) {
+function chunkMessage(message, transferId, { stringReferences = false, referenceMinLength = 0, chunkSize = 19 } = {}) {
   const tokens = [];
+  const stringIds = new Map();
+  let nextStringId = 0;
   function string(value, target) {
-    tokens.push({ type: 'string-start', target });
-    for (let offset = 0; offset < value.length; offset += 19) {
-      tokens.push({ type: 'string-chunk', value: value.slice(offset, offset + 19) });
+    const canReference = stringReferences && target === 'value' && value.length >= referenceMinLength;
+    if (canReference && stringIds.has(value)) {
+      tokens.push({ type: 'string-ref', id: stringIds.get(value) });
+      return;
     }
-    tokens.push({ type: 'string-end' });
+    tokens.push({ type: 'string-start', target });
+    for (let offset = 0; offset < value.length; offset += chunkSize) {
+      tokens.push({ type: 'string-chunk', value: value.slice(offset, offset + chunkSize) });
+    }
+    const id = canReference ? nextStringId++ : undefined;
+    if (id !== undefined) stringIds.set(value, id);
+    tokens.push({ type: 'string-end', ...(id === undefined ? {} : { id }) });
   }
   function value(item) {
     if (Array.isArray(item)) {
@@ -70,11 +79,16 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
     sendMessageFromView(message) {
       requests.push(message);
       if (message.type === 'mcp-request' && message.request.method === 'thread/read') {
+        const sharedLongString = chunkedThread ? 'x'.repeat(524_289) : undefined;
         const response = { type: 'mcp-response', message: {
           id: message.request.id,
-          result: { thread: { id: THREAD_ID, cwd: settings.cwd, path: 'C:\\sessions\\rollout.jsonl', canAcceptDirectInput: directInput } },
+          result: { thread: { id: THREAD_ID, cwd: settings.cwd, path: 'C:\\sessions\\rollout.jsonl',
+            environments: [{ cwd: settings.cwd }], canAcceptDirectInput: directInput,
+            ...(chunkedThread ? { retainedInstructions: sharedLongString, repeatedInstructions: sharedLongString } : {}) } },
         } };
-        const packets = chunkedThread ? chunkMessage(response, message.request.id) : [response];
+        const packets = chunkedThread ? chunkMessage(response, message.request.id, {
+          stringReferences: true, referenceMinLength: 524_289, chunkSize: 300_000,
+        }) : [response];
         packets.forEach((data, index) => schedule(() => emit('message', { data }), responseDelay + index));
       } else if (message.type === 'mcp-request' && message.request.method === 'fs/readFile') {
         const response = { type: 'mcp-response', message: { id: message.request.id, result: {
@@ -146,6 +160,11 @@ async function replay({ chunked = true, chunkedThread = false, chunkedError = fa
 }
 
 async function main() {
+  const referencePackets = chunkMessage({ first: 'same value', second: 'same value' }, 'string-reference-check',
+    { stringReferences: true, referenceMinLength: 1 });
+  assert.ok(referencePackets.some(packet => packet.tokens?.some(token => token.type === 'string-ref')),
+    '回归样本必须包含 string-ref');
+
   const { runtime, starts } = await replay();
   if (starts.length !== 1) console.log(JSON.stringify({ retryCount: starts.length, log: runtime.hook.log().slice(-8) }, null, 2));
   assert.equal(starts.length, 1, '令牌限流后必须恢复模板并自动发送一次 turn/start');
@@ -155,8 +174,8 @@ async function main() {
   console.log('ok  (回放实际令牌限流：分片文件恢复模板，自动重试一次，保留模型和计划模式)');
 
   assert.equal((await replay({ chunked: false })).starts.length, 1, '旧版完整消息仍然兼容');
-  assert.equal((await replay({ chunkedThread: true, chunkedError: true })).starts.length, 1, '分片的 thread/read 和错误通知都能识别');
-  console.log('ok  (完整消息兼容；分片错误通知、thread/read、fs/readFile 共用解码结果)');
+  assert.equal((await replay({ chunkedThread: true, chunkedError: true })).starts.length, 1, '带字符串引用的 thread/read 和分片错误通知都能识别');
+  console.log('ok  (完整消息兼容；分片通知、含 string-ref 的 thread/read、fs/readFile 共用解码结果)');
 
   assert.equal((await replay({ willRetry: true, chunkedError: true })).starts.length, 0, 'Codex 正在重试时不能重复发起');
   assert.equal((await replay({ errorKind: 'usageLimitExceeded', chunkedError: true })).starts.length, 0, '配额用尽不能因为消息分片而误重试');
@@ -221,6 +240,14 @@ async function main() {
   const small = makeHostMessageDecoder({ maxSize: 32 });
   for (const packet of chunkMessage(original, 'too-large')) assert.equal(small.read(packet), null, '超过大小上限必须丢弃');
   assert.equal(small.pending(), 0);
+
+  const invalidReferences = [];
+  const strictDecoder = makeHostMessageDecoder({ onError: message => invalidReferences.push(message) });
+  strictDecoder.read({ marker: HOST_CHUNK_MARKER, kind: 'start', transferId: 'undefined-ref', sequence: 0 });
+  strictDecoder.read({ marker: HOST_CHUNK_MARKER, kind: 'chunk', transferId: 'undefined-ref', sequence: 1,
+    tokens: [{ type: 'string-ref', id: 99 }] });
+  assert.equal(strictDecoder.pending(), 0, '未定义的字符串引用必须丢弃整条消息');
+  assert.match(invalidReferences[0], /字符串引用无效/);
 
   let clock = 0;
   const expiring = makeHostMessageDecoder({ now: () => clock, ttlMs: 100 });
