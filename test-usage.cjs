@@ -72,7 +72,12 @@ assert.match(usageLabel(mixed).title, /多模型/);
 console.log('ok  历史按轮回填，混合长短请求、重复上报、计数缺口、失败隔离及隐私');
 
 async function integration() {
-  const r = createRuntime();
+  const stored = new Map();
+  const initial = createRuntime({stored});
+  assert.equal(initial.hook.usageBarStatus().enabled, true, '首次启动应默认开启用量条');
+  initial.hook.setUsageBar(false);
+  initial.hook.stop();
+  const r = createRuntime({stored});
   const h = r.hook;
   const emit = (method, body, hostId = 'local') => r.emit('message', {data:{
     type:'mcp-notification',hostId,method,params:{threadId:THREAD_ID,...body},
@@ -82,6 +87,7 @@ async function integration() {
   const last = {inputTokens:54607,cachedInputTokens:40000,outputTokens:122};
   const batch = {turnId:'t1',tokenUsage:{last,total:last}};
   assert.equal(h.usageBarStatus().enabled,false);
+  assert.equal(h.autoCompactStatus().enabled,true,'关闭用量条不应影响自动压缩');
   emit('turn/started',start);
   emit('thread/tokenUsage/updated', batch);
   emit('turn/completed',finish);
@@ -102,10 +108,17 @@ async function integration() {
   assert.equal(r.requests.length,0,'没有本地回复节点时不能主动请求历史或发起模型回合');
   h.setUsageBar(false);
   assert.equal(h.usageBarStatus().enabled,false);
+  h.setUsageBar(true);
   h.stop();
   assert.equal(h.setUsageBar(true).enabled,false);
   assert.equal(h.usageBarStatus().snapshots,0);
-  console.log('ok  默认关闭、远程过滤、重复完成、会话隔离与停止清理');
+  const reopened = createRuntime({stored});
+  assert.equal(reopened.hook.usageBarStatus().enabled,true,'停止旧脚本不能覆盖重新开启的状态');
+  const noStorage = createRuntime({stored:null});
+  assert.equal(noStorage.hook.usageBarStatus().enabled,true);
+  assert.equal(noStorage.hook.setUsageBar(false).enabled,false);
+  assert.equal(noStorage.hook.setUsageBar(true).enabled,true);
+  console.log('ok  默认开启、开关持久化、远程过滤、重复完成、会话隔离与停止清理');
 }
 
 // 模拟一行被反复使用的回答。仅从最终展示给用户的提示文字核对统计值。
@@ -145,7 +158,7 @@ function usageRow(history = '', metadata = {sizeBytes:Buffer.byteLength(history)
     },
     decodeBase64Text: data => Buffer.from(data, 'base64').toString(),
   });
-  usageBar.setEnabled(true);
+  assert.equal(usageBar.status().enabled, true, '无本地存储时仍按默认配置显示用量条');
   const emit = (method, data) => usageBar.onEvent(method, {threadId:THREAD_ID, ...data});
   return {
     readCount: () => reads,

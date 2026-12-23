@@ -421,7 +421,9 @@ function makeUsageBar({rpc, readThread, decodeBase64Text, fiberOf, note}) {
     }
     return status();
   }
-  try { if (localStorage.getItem(toggleKey) === 'true') setEnabled(true, false); } catch { /* 默认关闭 */ }
+  let initialEnabled = true;
+  try { initialEnabled = localStorage.getItem(toggleKey) !== 'false'; } catch { /* 无本地存储时使用默认值 */ }
+  setEnabled(initialEnabled, false);
   return {onEvent, setEnabled, status, stop() { setEnabled(false, false); stopped = true; turns.clear(); }};
 }
 

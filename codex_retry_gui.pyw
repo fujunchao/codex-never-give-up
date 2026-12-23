@@ -117,10 +117,11 @@ def page_targets():
 
 
 STATS_EXPR = ("(()=>{const h=window.__codexRetryHook;"
-              "if(!h)return null;let usageBarEnabled=null;"
+              "if(!h)return null;let usageBarEnabled=null,compact=null;"
               "try{usageBarEnabled=h.usageBarStatus?.()?.enabled??null;}catch{}"
+              "try{const c=h.autoCompactStatus?.();if(c)compact={enabled:c.enabled,rounds:c.rounds};}catch{}"
               "return JSON.stringify({version:h.version||null,stats:h.stats(),"
-              "log:h.log().slice(-6),usageBarEnabled});})()")
+              "log:h.log().slice(-6),usageBarEnabled,compact});})()")
 
 
 def usage_expr(enabled, version):
@@ -131,12 +132,13 @@ def usage_expr(enabled, version):
             f"h.setUsageBar({json.dumps(enabled)});return h.usageBarStatus().enabled;}})()")
 
 
-def compact_expr(settings):
-    """向已注入的 hook 同步设置。旧 hook 没有接口时安全返回 null。"""
+def compact_expr(settings, version):
+    """同步压缩开关与轮次，并校验脚本实际应用的值。"""
     enabled = 'true' if settings.enabled else 'false'
     return ("(()=>{const h=window.__codexRetryHook;"
-            f"if(!h||typeof h.setAutoCompact!=='function')return null;"
-            f"return h.setAutoCompact({enabled},{settings.threshold});}})()")
+            f"if(!h||h.version!=={json.dumps(version)}||typeof h.setAutoCompact!=='function')return null;"
+            f"const c=h.setAutoCompact({enabled},{settings.threshold});"
+            f"return c?.enabled==={enabled}&&c.rounds==={settings.threshold};}})()")
 
 
 async def cdp_eval(session, target, expr):
@@ -178,8 +180,8 @@ class Worker(threading.Thread):
         try:
             self.compact_settings = load_settings(self.compact_settings_path)
         except (OSError, ValueError) as e:
-            self.compact_settings = CompactSettings()
-            self.say('log', line=f'自动压缩设置读取失败，已使用默认值：{e}')
+            self.compact_settings = CompactSettings(False)
+            self.say('log', line=f'自动压缩设置读取失败，已关闭：{e}')
         try:
             self.usage_bar_enabled = load_usage_bar_enabled(self.compact_settings_path)
         except (OSError, ValueError) as e:
@@ -270,18 +272,7 @@ class Worker(threading.Thread):
                 elif isinstance(c, tuple) and c and c[0] == 'usage-settings':
                     self.change_usage_bar(c[1])
                 elif isinstance(c, tuple) and c and c[0] == 'compact-settings':
-                    try:
-                        settings = CompactSettings(bool(c[1]), int(c[2]))
-                        save_settings(self.compact_settings_path, settings)
-                        self.compact_settings = settings
-                        await self.apply_compact_settings(s)
-                        self.say('compact-settings', enabled=settings.enabled,
-                                 threshold=settings.threshold, applied=True)
-                    except (OSError, ValueError, TypeError) as e:
-                        self.say('log', line=f'自动压缩设置保存失败：{e}')
-                        self.say('compact-settings', enabled=self.compact_settings.enabled,
-                                 threshold=self.compact_settings.threshold, applied=False,
-                                 error=str(e))
+                    self.change_compact(c[1], c[2])
                 await self.do_poll(s)
                 if not self.exe:                # 之後才安裝的話也能接上
                     self.exe = await asyncio.get_running_loop().run_in_executor(
@@ -294,6 +285,21 @@ class Worker(threading.Thread):
                     c = await asyncio.to_thread(self.cmd.get, timeout=2)
                 except queue.Empty:
                     c = None
+
+    def change_compact(self, enabled, threshold):
+        try:
+            # 切换开关沿用已保存的轮次，输入框内尚未确认的草稿继续保留。
+            value = self.compact_settings.threshold if threshold is None else threshold
+            settings = CompactSettings(enabled, value)
+            save_settings(self.compact_settings_path, settings)
+        except (OSError, ValueError, TypeError) as e:
+            self.say('log', line=f'自动压缩设置保存失败：{e}')
+            self.say('compact-settings', enabled=self.compact_settings.enabled,
+                     threshold=self.compact_settings.threshold, applied=False, error=str(e))
+            return
+        self.compact_settings = settings
+        self.say('compact-settings', enabled=enabled, threshold=settings.threshold,
+                 applied=True, toggle_only=threshold is None)
 
     def change_usage_bar(self, enabled):
         try:
@@ -329,12 +335,11 @@ class Worker(threading.Thread):
                         return
                     if await cdp_install(s, t, src, force=False):
                         self.injected.add(t['id'])
-                        await self.apply_compact_target(s, t)
                         self.say('log', line='新窗口已补上当前版本脚本')
                 except Exception as e:
                     self.say('log', line=f'新窗口注入失败：{e}')
         lines, live, outdated = [], 0, 0
-        usage_synced = True
+        usage_synced = compact_synced = True
         old_version = None
         for t in tg:
             try:
@@ -367,11 +372,16 @@ class Worker(threading.Thread):
                     old_version = d.get('version')
                     continue
             # 统一处理新窗口、已注入窗口、页面重载和版本升级，状态相同时不重复写入。
-            if d.get('usageBarEnabled') is not self.usage_bar_enabled:
+            usage_changed = d.get('usageBarEnabled') is not self.usage_bar_enabled
+            compact_changed = d.get('compact') != {'enabled': self.compact_settings.enabled,
+                                                    'rounds': self.compact_settings.threshold}
+            if usage_changed or compact_changed:
                 if await self.inspect_debug_owner(force=True) != 'current':
                     self.say('state', state='outdated', msg=self.debug_owner_message())
                     return
-                if not await self.apply_usage_target(s, t):
+                if compact_changed and not await self.apply_compact_target(s, t):
+                    compact_synced = False
+                if usage_changed and not await self.apply_usage_target(s, t):
                     usage_synced = False
             live += 1
             for line in (d.get('log') or []):
@@ -392,7 +402,7 @@ class Worker(threading.Thread):
         self.set_path(P_INJECTED, self.exe)
         self.say('state', state='on', msg=f'運作中（{live} 個視窗）',
                  clicks=len(self.seen_clicks), log=lines, version=self.expected_version,
-                 usage_synced=usage_synced)
+                 usage_synced=usage_synced, compact_synced=compact_synced)
 
     async def do_inject(self, s):
         await self.refresh_install_path(force=True)
@@ -451,7 +461,6 @@ class Worker(threading.Thread):
                 if await cdp_install(s, t, src):
                     ok += 1
                     self.injected.add(t['id'])
-                    await self.apply_compact_target(s, t)
             except Exception as e:
                 self.say('log', line=f'{str(t.get("url", "?"))[:38]}: {e}')
         self.say('log', line=f'注入 {ok} 個視窗成功' if ok else '注入失敗')
@@ -468,18 +477,11 @@ class Worker(threading.Thread):
 
     async def apply_compact_target(self, session, target):
         try:
-            await cdp_eval(session, target, compact_expr(self.compact_settings))
+            expr = compact_expr(self.compact_settings, self.expected_version)
+            return await cdp_eval(session, target, expr) is True
         except Exception as e:
-            # 旧版 hook 在更新前没有设置接口，不影响注入和重试功能。
-            self.say('log', line=f'自动压缩设置尚未接入当前窗口：{e}')
-
-    async def apply_compact_settings(self, session):
-        for target in page_targets():
-            if target.get('id') in self.injected:
-                if await self.inspect_debug_owner(force=True) != 'current':
-                    self.say('state', state='outdated', msg=self.debug_owner_message())
-                    return
-                await self.apply_compact_target(session, target)
+            self.say('log', line=f'自动压缩设置同步失败：{e}')
+            return False
 
 
 COLORS = {'off': '#9aa0a6', 'busy': '#e8a33d', 'outdated': '#e8a33d', 'on': '#2ecc71', 'error': '#e74c3c'}
@@ -523,10 +525,12 @@ def build(root, worker):
     compact.pack(fill='x', padx=14, pady=(8, 6))
     enabled_var = tk.BooleanVar(value=worker.compact_settings.enabled)
     threshold_var = tk.StringVar(value=str(worker.compact_settings.threshold))
-    tk.Checkbutton(compact, text='达到阈值后自动压缩（关闭时也关闭 100 轮兜底）',
-                   variable=enabled_var, bg='#16181d', fg='#e8eaed',
-                   activebackground='#16181d', activeforeground='#e8eaed',
-                   selectcolor='#232730', anchor='w').pack(fill='x', padx=8, pady=(5, 2))
+    compact_toggle = tk.Checkbutton(
+        compact, text='达到阈值后自动压缩（关闭时也关闭 100 轮兜底）',
+        variable=enabled_var, bg='#16181d', fg='#e8eaed',
+        activebackground='#16181d', activeforeground='#e8eaed',
+        selectcolor='#232730', anchor='w', cursor='hand2')
+    compact_toggle.pack(fill='x', padx=8, pady=(5, 2))
     compact_row = tk.Frame(compact, bg='#16181d')
     compact_row.pack(fill='x', padx=8, pady=(1, 6))
     tk.Label(compact_row, text='压缩轮次（1–99）', bg='#16181d', fg='#c5cad1',
@@ -550,16 +554,18 @@ def build(root, worker):
                               fg='#8a9099', font=(FONT, 8), anchor='w')
     compact_status.pack(fill='x', padx=8, pady=(0, 5))
 
-    def save_compact_from_ui():
+    def save_compact_from_ui(toggle_only=False):
         try:
-            threshold_value = parse_threshold(threshold_var.get())
+            threshold_value = None if toggle_only else parse_threshold(threshold_var.get())
         except ValueError as e:
             compact_status.configure(text=str(e), fg='#e74c3c')
             return
-        enabled_value = bool(enabled_var.get())
-        worker.cmd.put(('compact-settings', enabled_value, threshold_value))
-        compact_status.configure(text='正在应用设置…', fg='#e8a33d')
+        compact_toggle.configure(state='disabled')
+        compact_save.configure(state='disabled')
+        worker.cmd.put(('compact-settings', enabled_var.get(), threshold_value))
+        compact_status.configure(text='保存中…', fg='#e8a33d')
 
+    compact_toggle.configure(command=lambda: save_compact_from_ui(toggle_only=True))
     compact_save.configure(command=save_compact_from_ui)
 
     usage = tk.LabelFrame(root, text='API 用量统计条', bg='#16181d', fg='#e8eaed',
@@ -628,6 +634,13 @@ def build(root, worker):
                             usage_status.configure(text='已开启', fg='#2ecc71')
                         else:
                             usage_status.configure(text='待注入', fg='#e8a33d')
+                    if m['state'] == 'on' and str(compact_toggle.cget('state')) == 'normal':
+                        if not m.get('compact_synced', True):
+                            compact_status.configure(text='已保存，等待窗口同步', fg='#e8a33d')
+                        elif compact_status.cget('text') == '已保存，等待窗口同步':
+                            mode = '已开启' if enabled_var.get() else '已关闭'
+                            compact_status.configure(text=f'{mode}，每 {worker.compact_settings.threshold} 轮自动压缩',
+                                                     fg='#2ecc71')
                     col = COLORS.get(m['state'], COLORS['off'])
                     dot.itemconfig(circle, fill=col)
                     status.configure(text=m.get('msg', ''),
@@ -653,7 +666,10 @@ def build(root, worker):
                         usage_status.configure(text='保存失败', fg='#e74c3c')
                 elif m['kind'] == 'compact-settings':
                     enabled_var.set(bool(m.get('enabled')))
-                    threshold_var.set(str(m.get('threshold', DEFAULT_THRESHOLD)))
+                    compact_toggle.configure(state='normal')
+                    compact_save.configure(state='normal')
+                    if not m.get('toggle_only'):
+                        threshold_var.set(str(m.get('threshold', DEFAULT_THRESHOLD)))
                     if m.get('applied'):
                         mode = '已开启' if m.get('enabled') else '已关闭'
                         compact_status.configure(text=f'{mode}，每 {m.get("threshold")} 轮自动压缩',
@@ -662,14 +678,25 @@ def build(root, worker):
                         compact_status.configure(text=m.get('error', '设置应用失败'), fg='#e74c3c')
         except queue.Empty:
             pass
-        root.after(POLL_MS, pump)
+        ui['poll_timer'] = root.after(POLL_MS, pump)
 
+    def close_after_save():
+        # 勾选后立即关闭窗口也要等到本地写入完成，避免后台线程随进程退出。
+        if worker.is_alive() and any(str(control.cget('state')) == 'disabled'
+                                     for control in (compact_toggle, usage_toggle)):
+            root.after(100, close_after_save)
+            return
+        root.after_cancel(ui['poll_timer'])
+        worker.cmd.put('quit')
+        root.destroy()
+
+    root.protocol('WM_DELETE_WINDOW', close_after_save)
     pump.seen = set()
-    root.after(POLL_MS, pump)
+    ui['poll_timer'] = root.after(POLL_MS, pump)
     ui.update({'status': status, 'btn': btn, 'clicks': clicks,
                'path': pathlbl, 'version': versionlbl, 'pump': pump, 'put': put,
                'usage_enabled': usage_var, 'usage_toggle': usage_toggle, 'usage_status': usage_status,
-               'compact_enabled': enabled_var, 'compact_threshold': threshold_var,
+               'compact_toggle': compact_toggle, 'compact_enabled': enabled_var, 'compact_threshold': threshold_var,
                'compact_status': compact_status, 'compact_save': compact_save})
     return ui
 
@@ -679,7 +706,7 @@ def selftest():
     assert os.path.exists(os.path.join(res_dir(), 'codex-retry-hook.js')), '少了 hook js'
     assert len(hook_src()) > 500, 'hook js 太短，可能是空檔'
     assert CompactSettings().threshold == DEFAULT_THRESHOLD
-    assert CompactSettings().enabled is False
+    assert CompactSettings().enabled is True
     assert parse_threshold('1') == 1
     assert parse_threshold('99') == 99
     for invalid in ('0', '100'):
@@ -702,6 +729,7 @@ def selftest():
     def feed(*msgs):
         for m in msgs:
             w.out.put(m)
+        root.after_cancel(ui['poll_timer'])
         ui['pump']()
         root.update()
 
@@ -739,6 +767,19 @@ def selftest():
     assert expected in ui['version'].cget('text')
 
     # 单击立即入队，保存失败恢复原值；自检只模拟消息，不改用户设置。
+    previous_compact = w.compact_settings
+    ui['compact_threshold'].set('编辑中')
+    ui['compact_toggle'].invoke()
+    assert w.cmd.get_nowait() == ('compact-settings', not previous_compact.enabled, None)
+    feed({'kind': 'compact-settings', 'enabled': not previous_compact.enabled,
+          'threshold': previous_compact.threshold, 'applied': True, 'toggle_only': True})
+    assert ui['compact_threshold'].get() == '编辑中'
+    ui['compact_toggle'].invoke()
+    assert w.cmd.get_nowait() == ('compact-settings', previous_compact.enabled, None)
+    feed({'kind': 'compact-settings', 'enabled': not previous_compact.enabled,
+          'threshold': previous_compact.threshold, 'applied': False})
+    assert ui['compact_enabled'].get() is not previous_compact.enabled
+    assert ui['compact_threshold'].get() == str(previous_compact.threshold)
     previous = w.usage_bar_enabled
     ui['usage_toggle'].invoke()
     assert w.cmd.get_nowait() == ('usage-settings', not previous)
@@ -757,7 +798,7 @@ def selftest():
     assert not any('不用你等' in t for t in texts), f'副標題還在: {texts}'
 
     root.destroy()
-    print('ok  (路径四态 / 未找到禁止注入 / 忙碌锁定 / 计数 / 统计条切换与保存失败恢复)')
+    print('ok  (路径四态 / 未找到禁止注入 / 忙碌锁定 / 计数 / 两个开关即时保存与失败恢复)')
 
 
 def main():

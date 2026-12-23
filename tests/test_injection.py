@@ -153,6 +153,25 @@ class FakeSession:
 
 
 class InstallProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = pathlib.Path(folder.name) / 'settings.json'
+        path_override = patch.object(codex_hook, 'settings_path', return_value=self.path)
+        path_override.start()
+        self.addCleanup(path_override.stop)
+
+    async def test_remembers_explicit_off_and_threshold_during_hot_swap(self):
+        gui.save_settings(self.path, gui.CompactSettings(False, 63))
+        gui.save_usage_bar_enabled(self.path, False)
+        session = FakeSession(VERSION)
+        await install_hook(session, {'webSocketDebuggerUrl': 'ws://test'}, SOURCE)
+        immediate = session.socket.messages[2]['params']['expression']
+        self.assertIn('setAutoCompact?.(false,63)', immediate)
+        self.assertIn('setUsageBar?.(false)', immediate)
+        self.assertFalse(gui.load_usage_bar_enabled(self.path))
+        self.assertEqual(gui.load_settings(self.path), gui.CompactSettings(False, 63))
+
     async def test_current_page_syncs_offline_settings_without_freezing_future_reloads(self):
         for value, expected in ((True, 'true'), (False, 'false'), (ValueError(), 'false')):
             session = FakeSession(VERSION)
@@ -166,14 +185,22 @@ class InstallProtocolTests(unittest.IsolatedAsyncioTestCase):
         target = {'webSocketDebuggerUrl': 'ws://test'}
         with self.assertRaisesRegex(RuntimeError, '版本不一致'):
             await install_hook(FakeSession(None), target, SOURCE)
+        self.assertFalse(self.path.exists())
         session = FakeSession(VERSION)
         self.assertEqual(await install_hook(session, target, SOURCE), VERSION)
+        self.assertTrue(self.path.exists())
+        self.assertTrue(gui.load_usage_bar_enabled(self.path))
+        self.assertTrue(gui.load_settings(self.path).enabled)
         registrations = [m for m in session.socket.messages if m['method'] == 'Page.addScriptToEvaluateOnNewDocument']
         self.assertEqual(len(registrations), 1)
         self.assertEqual(registrations[0]['params']['source'], install_source(SOURCE))
 
 
 class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
+    def snapshot(self, usage_enabled, compact_enabled=True, threshold=95):
+        return json.dumps({'version': VERSION, 'usageBarEnabled': usage_enabled,
+                           'compact': {'enabled': compact_enabled, 'rounds': threshold}})
+
     def worker(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -203,7 +230,7 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
         worker = self.worker()
         worker.injected.add('managed')
         worker.usage_bar_enabled = True
-        values = [json.dumps({'version': None}), json.dumps({'version': VERSION, 'usageBarEnabled': False}), True]
+        values = [json.dumps({'version': None}), self.snapshot(False), True]
         with patch.object(gui, 'page_targets', return_value=[{'id': 'managed'}]), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
@@ -218,7 +245,7 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
         worker = self.worker()
         worker.injected.add('closed-window')
         worker.usage_bar_enabled = True
-        values = [None, json.dumps({'version': VERSION, 'usageBarEnabled': False}), True]
+        values = [self.snapshot(False), True]
         with patch.object(gui, 'page_targets', return_value=[{'id': 'new-window'}]), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
@@ -233,7 +260,8 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_managed_window_recovers_a_missing_hook_after_reload(self):
         worker = self.worker()
         worker.injected.add('reloaded-window')
-        values = [None, json.dumps({'version': VERSION, 'usageBarEnabled': True}), False]
+        worker.usage_bar_enabled = False
+        values = [None, self.snapshot(True), False]
         with patch.object(gui, 'page_targets', return_value=[{'id': 'reloaded-window'}]), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
@@ -246,24 +274,54 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
 
     def test_usage_switch_saved_while_offline_and_restored_after_save_failure(self):
         worker = self.worker()
-        self.assertIs(worker.usage_bar_enabled, False)
-        worker.change_usage_bar(True)
+        self.assertIs(worker.usage_bar_enabled, True)
+        worker.change_usage_bar(False)
         self.assertTrue(worker.out.get_nowait()['saved'])
         with patch.object(gui, 'settings_path', return_value=worker.compact_settings_path):
             restarted = gui.Worker()
-        self.assertIs(restarted.usage_bar_enabled, True)
+        self.assertIs(restarted.usage_bar_enabled, False)
         with patch.object(gui, 'save_usage_bar_enabled', side_effect=OSError('write failed')):
-            restarted.change_usage_bar(False)
-        self.assertIs(restarted.usage_bar_enabled, True)
+            restarted.change_usage_bar(True)
+        self.assertIs(restarted.usage_bar_enabled, False)
         self.assertEqual(restarted.out.get_nowait()['kind'], 'log')
-        self.assertEqual(restarted.out.get_nowait(), {'kind': 'usage-settings', 'enabled': True, 'saved': False})
+        self.assertEqual(restarted.out.get_nowait(), {'kind': 'usage-settings', 'enabled': False, 'saved': False})
+
+    def test_both_toggles_persist_independently_across_restarts(self):
+        worker = self.worker()
+        worker.change_compact(True, 77)
+        worker.change_usage_bar(False)
+        worker.change_compact(False, None)
+        with patch.object(gui, 'settings_path', return_value=worker.compact_settings_path):
+            restarted = gui.Worker()
+            self.assertEqual(restarted.compact_settings, gui.CompactSettings(False, 77))
+            self.assertFalse(restarted.usage_bar_enabled)
+            with patch.object(gui, 'save_settings', side_effect=OSError('write failed')):
+                restarted.change_compact(True, None)
+            self.assertEqual(restarted.compact_settings, gui.CompactSettings(False, 77))
+            restarted.change_compact(True, None)
+            final = gui.Worker()
+            self.assertEqual(final.compact_settings, gui.CompactSettings(True, 77))
+            self.assertFalse(final.usage_bar_enabled)
+
+    async def test_compact_sync_retries_after_failure_and_skips_matching_window(self):
+        worker = self.worker()
+        worker.change_compact(False, 64)
+        values = [self.snapshot(True), False, self.snapshot(True), True, self.snapshot(True, False, 64)]
+        with patch.object(gui, 'page_targets', return_value=[{'id': 'current'}]), \
+             patch.object(gui, 'find_codex', return_value=worker.exe), \
+             patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
+             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)) as evaluate:
+            for expected in (False, True, True):
+                await worker.do_poll(None)
+                self.assertIs(self.state(worker)['compact_synced'], expected)
+        self.assertEqual(evaluate.await_count, 5)
+        self.assertEqual(evaluate.await_args_list[1].args[2], gui.compact_expr(worker.compact_settings, VERSION))
 
     async def test_already_running_hook_syncs_only_when_the_value_differs(self):
         worker = self.worker()
         worker.change_usage_bar(True)
         targets = [{'id': 'first'}, {'id': 'second'}]
-        values = [json.dumps({'version': VERSION, 'usageBarEnabled': False}), True,
-                  json.dumps({'version': VERSION, 'usageBarEnabled': True})]
+        values = [self.snapshot(False), True, self.snapshot(True)]
         with patch.object(gui, 'page_targets', return_value=targets), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
@@ -280,7 +338,7 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
         worker.injected.add('managed')
         worker.last_debug_check = time.monotonic()
         worker.debug_status = 'current'
-        value = json.dumps({'version': VERSION, 'usageBarEnabled': True})
+        value = self.snapshot(False)
         with patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=['old-codex.exe']), \
              patch.object(gui, 'page_targets', return_value=[{'id': 'managed'}]), \
@@ -292,7 +350,7 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_sync_failure_does_not_disable_retry_and_is_retried_next_poll(self):
         worker = self.worker()
         worker.change_usage_bar(True)
-        value = json.dumps({'version': VERSION, 'usageBarEnabled': False})
+        value = self.snapshot(False)
         values = [value, OSError('closed'), value, True]
         with patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \

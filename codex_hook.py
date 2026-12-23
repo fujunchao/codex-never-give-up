@@ -6,7 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 
-from auto_compact_settings import load_usage_bar_enabled, settings_path
+from auto_compact_settings import (CompactSettings, ensure_settings, load_settings,
+                                   load_usage_bar_enabled, settings_path)
 
 
 USAGE_MODULE_NAME = 'codex-usage-bar.js'
@@ -94,11 +95,17 @@ async def install_hook(session, target, source, force=True):
     expected = hook_version(source)
     wrapped = install_source(source)
     # 命令行和热换也要应用离线时保存的设置。重载脚本沿用窗口中最后一次切换的值。
+    path = settings_path()
     try:
-        enabled = load_usage_bar_enabled(settings_path())
+        enabled = load_usage_bar_enabled(path)
     except (OSError, ValueError):
         enabled = False
+    try:
+        compact = load_settings(path)
+    except (OSError, ValueError):
+        compact = CompactSettings(False)
     current = install_source(source, force=force) + (
+        f';\nwindow.__codexRetryHook?.setAutoCompact?.({json.dumps(compact.enabled)},{compact.threshold})'
         f';\nwindow.__codexRetryHook?.setUsageBar?.({json.dumps(enabled)});'
     )
     async with session.ws_connect(target["webSocketDebuggerUrl"], max_msg_size=0, timeout=15) as ws:
@@ -127,4 +134,10 @@ async def install_hook(session, target, source, force=True):
         actual = result.get("result", {}).get("value")
         if actual != expected:
             raise RuntimeError(f"注入版本不一致：预期 {expected}，实际 {actual or '无版本标记'}")
+        try:
+            ensure_settings(path)
+        except (OSError, ValueError) as error:
+            # 只读目录或配置损坏时保留原文件，已安装的重试脚本仍可工作。
+            import warnings
+            warnings.warn(f'无法补齐本地设置，独立插件可能重复显示：{error}', RuntimeWarning)
         return actual

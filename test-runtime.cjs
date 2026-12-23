@@ -58,7 +58,7 @@ function chunkMessage(message, transferId, { stringReferences = false, reference
 }
 
 function createRuntime({ chunked = true, chunkedThread = false, directInput = true,
-                         settings = SETTINGS, responseDelay = 0, startDelay = 0,
+                         settings = SETTINGS, responseDelay = 0, startDelay = 0, stored = new Map(),
                          startOutcome = 'success', rejectRead = false, importModuleDynamically } = {}) {
   let clock = 1_000_000;
   let nextId = 0;
@@ -66,7 +66,6 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
   const timers = new Map();
   const requests = [];
   const startTimes = [];
-  const stored = new Map();
   function addEventListener(type, handler) {
     if (!listeners.has(type)) listeners.set(type, new Set());
     listeners.get(type).add(handler);
@@ -126,7 +125,7 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
     window,
     Symbol, // 与宿主共用 Symbol.dispose，模拟桌面版对直接回包的释放约定。
     document: { addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [], documentElement: {} },
-    localStorage: { getItem: key => stored.get(key) || null, setItem: (key, value) => stored.set(key, value) },
+    localStorage: stored && { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) },
     MutationObserver: class { observe() {} disconnect() {} },
     crypto: { randomUUID: () => `test-${++nextId}` },
     console: { log() {} },
@@ -359,6 +358,9 @@ function testStringReferences() {
 
 async function testAutoCompact() {
   const { isSessionTurnLimitError, normalizeAutoCompactSettings } = require('./codex-retry-hook.js');
+  assert.deepEqual(normalizeAutoCompactSettings(null), { enabled: true, rounds: 95 });
+  assert.deepEqual(normalizeAutoCompactSettings({ rounds: 78 }), { enabled: true, rounds: 78 });
+  assert.deepEqual(normalizeAutoCompactSettings({ enabled: false }), { enabled: false, rounds: 95 });
   assert.deepEqual(normalizeAutoCompactSettings({ enabled: true, rounds: 99 }),
     { enabled: true, rounds: 99 });
   assert.deepEqual(normalizeAutoCompactSettings({ enabled: true, rounds: 100 }),
@@ -368,7 +370,8 @@ async function testAutoCompact() {
   assert.equal(isSessionTurnLimitError({ message: 'session output contains that phrase' }), false);
 
   const runtime = createRuntime({ chunked: false });
-  assert.equal(runtime.hook.autoCompactStatus().enabled, false, '默认必须关闭自动压缩');
+  assert.equal(runtime.hook.autoCompactStatus().enabled, true, '首次启动应默认开启自动压缩');
+  assert.equal(runtime.hook.autoCompactStatus().rounds, 95);
   runtime.hook.setAutoCompact(true, 2);
   assert.deepEqual(JSON.parse(JSON.stringify(runtime.hook.autoCompactStatus())),
     { enabled: true, rounds: 2, counts: {} });
@@ -386,7 +389,19 @@ async function testAutoCompact() {
   assert.deepEqual(Object.keys(compact[0].request.params), ['threadId']);
   assert.equal(runtime.hook.autoCompactStatus().counts[THREAD_ID], undefined, '压缩确认后计数归零');
 
-  const disabled = createRuntime({ chunked: false });
+  const stored = new Map();
+  const original = createRuntime({ stored });
+  original.hook.setAutoCompact(true, 72);
+  original.emit('message', { data: { type: 'mcp-notification', method: 'turn/completed',
+    params: { threadId: THREAD_ID, turn: { id: TURN_ID, status: 'completed' } } } });
+  original.hook.setAutoCompact(false);
+  original.hook.stop();
+  const disabled = createRuntime({ chunked: false, stored });
+  const restored = disabled.hook.autoCompactStatus();
+  assert.equal(restored.enabled, false);
+  assert.equal(restored.rounds, 72, '单独关闭开关不能重置自定义轮次');
+  assert.equal(restored.counts[THREAD_ID], 1, '重载时保留已完成轮数');
+  assert.equal(disabled.hook.usageBarStatus().enabled, true, '自动压缩开关与用量条独立');
   disabled.emit('message', { data: { type: 'mcp-notification', method: 'error', params: {
     threadId: THREAD_ID, turnId: TURN_ID, willRetry: false,
     error: { code: 'session_turn_limit_exceeded', message: 'limit' },
@@ -395,8 +410,11 @@ async function testAutoCompact() {
   assert.equal(disabled.requests.filter(m => m.request?.method === 'thread/compact/start').length, 0,
     '关闭开关时 100 轮兜底也必须关闭');
 
-  const fallback = createRuntime({ chunked: false });
-  fallback.hook.setAutoCompact(true, 95);
+  disabled.hook.setAutoCompact({enabled:true});
+  disabled.hook.stop();
+  const fallback = createRuntime({ chunked: false, stored });
+  assert.equal(fallback.hook.autoCompactStatus().enabled, true);
+  assert.equal(fallback.hook.autoCompactStatus().rounds, 72);
   fallback.emit('message', { data: { type: 'mcp-notification', method: 'error', params: {
     threadId: THREAD_ID, turnId: TURN_ID, willRetry: false,
     error: { code: 'session_turn_limit_exceeded', message: 'limit' },
@@ -404,7 +422,11 @@ async function testAutoCompact() {
   await fallback.advance(1000);
   assert.equal(fallback.requests.filter(m => m.request?.method === 'thread/compact/start').length, 1,
     '结构化 100 轮错误应触发一次兜底压缩');
-  console.log('ok  (自动压缩开关、1–99 阈值、回合计数、原生压缩 RPC 与 100 轮兜底)');
+  const noStorage = createRuntime({ stored: null });
+  assert.equal(noStorage.hook.autoCompactStatus().enabled, true);
+  assert.equal(noStorage.hook.setAutoCompact(false, 63).enabled, false);
+  assert.equal(noStorage.hook.setAutoCompact(true).rounds, 63);
+  console.log('ok  (自动压缩默认开启、保存开关与阈值、回合计数、原生压缩 RPC 与 100 轮兜底)');
 }
 
 async function main() {

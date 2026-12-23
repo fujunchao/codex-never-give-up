@@ -95,7 +95,7 @@ def exercise(page, script, screenshots):
     page.add_script_tag(content=script)
     bar = page.locator(BAR)
     expect(bar).to_have_count(0)
-    page.evaluate('window.__codexRetryHook.setUsageBar(true)')
+    assert page.evaluate('window.__codexRetryHook.usageBarStatus().enabled') is True
     page.evaluate("startTurn('alpha', 54607, 40000)")
     expect(bar).to_have_count(0)
     page.evaluate("finishTurn('alpha')")
@@ -133,6 +133,15 @@ def exercise(page, script, screenshots):
     expect(bar).to_have_text(alpha)
     page.evaluate('window.__codexRetryHook.stop()')
     expect(bar).to_have_count(0)
+    page.reload()
+    page.add_script_tag(content=script)
+    assert page.evaluate('window.__codexRetryHook.usageBarStatus().enabled') is True
+    page.evaluate('window.__codexRetryHook.setUsageBar(false); window.__codexRetryHook.setAutoCompact(false, 73)')
+    page.reload()
+    page.add_script_tag(content=script)
+    assert page.evaluate('window.__codexRetryHook.usageBarStatus().enabled') is False
+    compact = page.evaluate('window.__codexRetryHook.autoCompactStatus()')
+    assert compact['enabled'] is False and compact['rounds'] == 73
     print('ok  重绘、去重、跨会话隔离、开关与停止清理')
 
 

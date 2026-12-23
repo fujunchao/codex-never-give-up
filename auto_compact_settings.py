@@ -9,11 +9,12 @@ from tempfile import NamedTemporaryFile
 MIN_THRESHOLD = 1
 MAX_THRESHOLD = 99
 DEFAULT_THRESHOLD = 95
+DEFAULT_USAGE_BAR_ENABLED = True
 
 
 @dataclass(frozen=True)
 class CompactSettings:
-    enabled: bool = False
+    enabled: bool = True
     threshold: int = DEFAULT_THRESHOLD
 
     def __post_init__(self):
@@ -37,7 +38,7 @@ def parse_threshold(text):
 
 def _read_document(path):
     try:
-        with Path(path).open(encoding='utf-8') as file:
+        with Path(path).open(encoding='utf-8-sig') as file:
             data = json.load(file)
     except FileNotFoundError:
         return {}
@@ -48,7 +49,7 @@ def _read_document(path):
 
 def load_settings(path):
     data = _read_document(path)
-    return CompactSettings(data.get('auto_compact_enabled', False),
+    return CompactSettings(data.get('auto_compact_enabled', CompactSettings.enabled),
                            data.get('auto_compact_threshold', DEFAULT_THRESHOLD))
 
 
@@ -60,7 +61,7 @@ def save_settings(path, settings):
 
 
 def load_usage_bar_enabled(path):
-    enabled = _read_document(path).get('api_usage_bar_enabled', False)
+    enabled = _read_document(path).get('api_usage_bar_enabled', DEFAULT_USAGE_BAR_ENABLED)
     if type(enabled) is not bool:
         raise ValueError('API 用量统计条开关必须是布尔值')
     return enabled
@@ -72,10 +73,25 @@ def save_usage_bar_enabled(path, enabled):
     _update_document(path, api_usage_bar_enabled=enabled)
 
 
+def ensure_settings(path):
+    """注入成功后补齐缺失字段，使独立插件也能识别默认开启的统计条。"""
+    data = _read_document(path)
+    defaults = {'auto_compact_enabled': CompactSettings.enabled,
+                'auto_compact_threshold': DEFAULT_THRESHOLD,
+                'api_usage_bar_enabled': DEFAULT_USAGE_BAR_ENABLED}
+    missing = {key: value for key, value in defaults.items() if key not in data}
+    if missing:
+        _write_document(path, {**data, **missing})
+
+
 def _update_document(path, **changes):
     # 仅合并本次保存的字段，保留其他功能的设置，也不主动写入未配置的开关。
     data = _read_document(path)
     data.update(changes)
+    _write_document(path, data)
+
+
+def _write_document(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
@@ -92,7 +108,7 @@ def _update_document(path, **changes):
 
 def selftest():
     import tempfile
-    assert CompactSettings() == CompactSettings(False, DEFAULT_THRESHOLD)
+    assert CompactSettings() == CompactSettings(True, DEFAULT_THRESHOLD)
     assert parse_threshold('1') == 1
     assert parse_threshold('99') == 99
     for invalid in ('', '0', '100', '-1', '1.5', 'abc'):
@@ -112,10 +128,14 @@ def selftest():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'settings.json'
         assert load_settings(path) == CompactSettings()
-        expected = CompactSettings(True, 99)
+        assert load_usage_bar_enabled(path) is True
+        expected = CompactSettings(False, 99)
         save_settings(path, expected)
+        save_usage_bar_enabled(path, False)
+        ensure_settings(path)
         assert load_settings(path) == expected
-    print('ok  (自动压缩设置默认值 / 1–99 边界 / 非法值 / 持久化)')
+        assert load_usage_bar_enabled(path) is False
+    print('ok  (两个开关默认开启 / 1–99 边界 / 非法值 / 记住关闭状态和阈值)')
 
 
 if __name__ == '__main__':

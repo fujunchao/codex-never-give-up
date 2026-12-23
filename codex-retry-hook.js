@@ -280,13 +280,13 @@
   const TPL_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天
   const TPL_MAX_BYTES = 200_000; // localStorage 別塞爆
 
-  // 自动压缩设置。默认关闭，避免升级后改变现有重试工具的行为。
+  // 首次使用默认每 95 轮自动压缩。已保存的关闭状态和自定义轮次优先。
   // rounds 代表一个会话中已完成的模型回合数，允许 1 到 99。
   const AUTO_COMPACT_KEY = "codexRetryHook.autoCompact.v1";
   const AUTO_COMPACT_DEFAULT_ROUNDS = 95;
   function normalizeAutoCompactSettings(value) {
     const source = value && typeof value === "object" ? value : {};
-    const enabled = source.enabled === true;
+    const enabled = source.enabled !== false;
     const rounds = Number.isInteger(source.rounds) && source.rounds >= 1 && source.rounds <= 99
       ? source.rounds : AUTO_COMPACT_DEFAULT_ROUNDS;
     return { enabled, rounds };
@@ -333,7 +333,7 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-12-23.codex-26.1218-v3";
+  const HOOK_VERSION = "2026-12-23.codex-26.1218-v4";
   /* USAGE_BAR_MODULE */
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
@@ -705,8 +705,8 @@
     const incoming = enabledOrSettings && typeof enabledOrSettings === "object"
       ? enabledOrSettings : { enabled: enabledOrSettings, rounds };
     const settings = normalizeAutoCompactSettings({
-      enabled: incoming.enabled,
-      rounds: incoming.rounds,
+      enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : autoCompactSettings.enabled,
+      rounds: incoming.rounds ?? autoCompactSettings.rounds,
     });
     if (incoming.rounds !== undefined &&
         !(Number.isInteger(incoming.rounds) && incoming.rounds >= 1 && incoming.rounds <= 99)) {

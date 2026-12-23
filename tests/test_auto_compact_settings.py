@@ -4,13 +4,13 @@ import unittest
 from pathlib import Path
 
 from auto_compact_settings import (CompactSettings, DEFAULT_THRESHOLD, load_settings,
-                                   load_usage_bar_enabled, parse_threshold, save_settings,
+                                   ensure_settings, load_usage_bar_enabled, parse_threshold, save_settings,
                                    save_usage_bar_enabled)
 
 
 class AutoCompactSettingsTests(unittest.TestCase):
     def test_default_and_valid_boundaries(self):
-        self.assertEqual(CompactSettings(), CompactSettings(False, DEFAULT_THRESHOLD))
+        self.assertEqual(CompactSettings(), CompactSettings(True, DEFAULT_THRESHOLD))
         self.assertEqual(parse_threshold('1'), 1)
         self.assertEqual(parse_threshold('99'), 99)
 
@@ -34,12 +34,25 @@ class UsageBarSettingsTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / 'settings.json'
 
-    def test_default_does_not_opt_in_or_write_key_for_legacy_settings(self):
-        self.assertIs(load_usage_bar_enabled(self.path), False)
+    def test_defaults_do_not_write_before_injection_or_an_explicit_change(self):
+        self.assertIs(load_usage_bar_enabled(self.path), True)
         self.assertFalse(self.path.exists())
-        save_settings(self.path, CompactSettings(True, 82))
-        self.assertIs(load_usage_bar_enabled(self.path), False)
+        save_settings(self.path, CompactSettings(False, 82))
+        self.assertIs(load_usage_bar_enabled(self.path), True)
         self.assertNotIn('api_usage_bar_enabled', json.loads(self.path.read_text(encoding='utf-8')))
+        ensure_settings(self.path)
+        self.assertIs(json.loads(self.path.read_text(encoding='utf-8'))['api_usage_bar_enabled'], True)
+        self.assertEqual(load_settings(self.path), CompactSettings(False, 82))
+
+    def test_defaults_are_only_filled_when_absent(self):
+        ensure_settings(self.path)
+        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8')), {
+            'auto_compact_enabled': True, 'auto_compact_threshold': 95, 'api_usage_bar_enabled': True})
+        self.path.write_text('{"other":42,"api_usage_bar_enabled":false}', encoding='utf-8-sig')
+        ensure_settings(self.path)
+        self.assertFalse(load_usage_bar_enabled(self.path))
+        self.assertEqual(load_settings(self.path), CompactSettings(True, 95))
+        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['other'], 42)
 
     def test_each_save_preserves_other_settings_and_explicit_off(self):
         self.path.write_text('{"future_option": {"value": 7}}', encoding='utf-8')
@@ -71,6 +84,8 @@ class UsageBarSettingsTests(unittest.TestCase):
                 save_usage_bar_enabled(self.path, True)
             with self.assertRaises(ValueError):
                 save_settings(self.path, CompactSettings())
+            with self.assertRaises(ValueError):
+                ensure_settings(self.path)
             self.assertEqual(self.path.read_text(encoding='utf-8'), corrupt)
 
 
