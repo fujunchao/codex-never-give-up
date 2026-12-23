@@ -113,6 +113,10 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
           ? { id, error: { code: -32602, message: 'invalid parameters' } }
           : { id, result: { turn: { id: 'started-' + id, status: 'inProgress' } } };
         schedule(() => emit('message', { data: { type: 'mcp-response', hostId: 'local', message: reply } }), startDelay);
+      } else if (message.type === 'mcp-request' && message.request.method === 'thread/compact/start') {
+        const id = message.request.id;
+        schedule(() => emit('message', { data: { type: 'mcp-response', hostId: 'local',
+          message: { id, result: { threadId: message.request.params.threadId, status: 'started' } } } }), startDelay);
       }
       // 新版应用以 start / chunk / end 分片传回大文件，旧脚本因此误判没有响应。
       return Promise.resolve();
@@ -351,8 +355,59 @@ function testStringReferences() {
   console.log('ok  (字符串引用值还原、传输隔离、重复和非法标识丢弃)');
 }
 
+async function testAutoCompact() {
+  const { isSessionTurnLimitError, normalizeAutoCompactSettings } = require('./codex-retry-hook.js');
+  assert.deepEqual(normalizeAutoCompactSettings({ enabled: true, rounds: 99 }),
+    { enabled: true, rounds: 99 });
+  assert.deepEqual(normalizeAutoCompactSettings({ enabled: true, rounds: 100 }),
+    { enabled: true, rounds: 95 });
+  assert.equal(isSessionTurnLimitError({ code: 'session_turn_limit_exceeded' }), true);
+  assert.equal(isSessionTurnLimitError({ message: 'This conversation reached 100 model turns' }), true);
+  assert.equal(isSessionTurnLimitError({ message: 'session output contains that phrase' }), false);
+
+  const runtime = createRuntime({ chunked: false });
+  assert.equal(runtime.hook.autoCompactStatus().enabled, false, '默认必须关闭自动压缩');
+  runtime.hook.setAutoCompact(true, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(runtime.hook.autoCompactStatus())),
+    { enabled: true, rounds: 2, counts: {} });
+  for (let i = 0; i < 2; i++) {
+    runtime.emit('message', { data: { type: 'mcp-notification', method: 'turn/started',
+      params: { threadId: THREAD_ID, turn: { id: `round-${i}`, status: 'inProgress' } } } });
+    runtime.emit('message', { data: { type: 'mcp-notification', method: 'turn/completed',
+      params: { threadId: THREAD_ID, turn: { id: `round-${i}`, status: 'completed', items: [] } } } });
+  }
+  await runtime.advance(1000);
+  const compact = runtime.requests.filter(m => m.request?.method === 'thread/compact/start');
+  assert.equal(compact.length, 1, '达到阈值后应发起一次原生压缩 RPC');
+  // RPC 参数对象来自隔离的 VM realm，不能用 deepStrictEqual 比较原型。
+  assert.equal(compact[0].request.params.threadId, THREAD_ID);
+  assert.deepEqual(Object.keys(compact[0].request.params), ['threadId']);
+  assert.equal(runtime.hook.autoCompactStatus().counts[THREAD_ID], undefined, '压缩确认后计数归零');
+
+  const disabled = createRuntime({ chunked: false });
+  disabled.emit('message', { data: { type: 'mcp-notification', method: 'error', params: {
+    threadId: THREAD_ID, turnId: TURN_ID, willRetry: false,
+    error: { code: 'session_turn_limit_exceeded', message: 'limit' },
+  } } });
+  await disabled.advance(1000);
+  assert.equal(disabled.requests.filter(m => m.request?.method === 'thread/compact/start').length, 0,
+    '关闭开关时 100 轮兜底也必须关闭');
+
+  const fallback = createRuntime({ chunked: false });
+  fallback.hook.setAutoCompact(true, 95);
+  fallback.emit('message', { data: { type: 'mcp-notification', method: 'error', params: {
+    threadId: THREAD_ID, turnId: TURN_ID, willRetry: false,
+    error: { code: 'session_turn_limit_exceeded', message: 'limit' },
+  } } });
+  await fallback.advance(1000);
+  assert.equal(fallback.requests.filter(m => m.request?.method === 'thread/compact/start').length, 1,
+    '结构化 100 轮错误应触发一次兜底压缩');
+  console.log('ok  (自动压缩开关、1–99 阈值、回合计数、原生压缩 RPC 与 100 轮兜底)');
+}
+
 async function main() {
   testStringReferences();
+  await testAutoCompact();
   await testDelivery();
   await testThreadIsolation();
   await testLimits();

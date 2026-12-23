@@ -10,14 +10,14 @@
 
 ## 当前版本兼容性
 
-`v1.8.0` 适配 Windows Codex MSIX `26.1218.5643.0`，内置命令行工具版本为
+`v1.9.0` 适配 Windows Codex MSIX `26.1218.5643.0`，内置命令行工具版本为
 `0.180.0-alpha.5`。本版修复了识别到 HTTP 429 后，旧请求通道被拒导致后台重试未启动的问题。
 后台重试收到新回合确认后才计数，结果未知时不会自动重复提交同一请求。
 
-脚本版本为 `2026-12-23.codex-26.1218-v1`，覆盖当前协议的 28 种错误和 2 种旧版错误。
-详见[26.1218 兼容性报告](docs/compatibility-26.1218.5643.0.md)和[发布说明](docs/releases/v1.8.0.md)。
+脚本版本为 `2026-12-23.codex-26.1218-v2`，覆盖当前协议的 28 种错误和 2 种旧版错误。
+新增按轮次自动压缩设置。详见[26.1218 兼容性报告](docs/compatibility-26.1218.5643.0.md)和[发布说明](docs/releases/v1.9.0.md)。
 
-Windows 用户可直接下载 [v1.8.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.8.0/codex-never-give-up.exe)。
+Windows 用户可在 [v1.9.0 发布页](https://github.com/fujunchao/codex-never-give-up/releases/tag/v1.9.0)下载 EXE。
 替换旧 EXE 后点击“重新注入”；源码更新不会自动改变旧 EXE 内嵌的脚本。
 已有调试端口时，源码用户也可运行 `python tools/hotswap.py` 热换，无需重启 Codex。
 
@@ -69,6 +69,10 @@ pythonw codex_retry_gui.pyw
 按“一键注入”。已有调试端口时直接注入；否则关闭 Codex，再以 Store 套件启动方式
 带 `--remote-debugging-port` 重开，注入所有窗口。之后新开的窗口自动补上。全程没有主控台黑框。
 检测到旧脚本时显示“需重新注入”及实际版本，成功注入后核对运行中的版本。
+
+窗口中的“按轮次自动压缩”设置支持开关和 **1–99 轮**阈值，默认关闭、阈值为 **95**。
+保存后会同步到已注入的 Codex 窗口，并写入 `%LOCALAPPDATA%\codex-never-give-up\settings.json`。
+关闭开关时，达到 Codex 100 轮上限也不会自动发起压缩。建议先保持 95 轮，长任务可按需要调整。
 
 找不到 Codex 安裝路徑時按鈕是灰的，不會亂跑。
 

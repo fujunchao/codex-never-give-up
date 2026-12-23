@@ -7,6 +7,9 @@
 import asyncio, json, os, queue, subprocess, sys, threading, time
 import urllib.request
 from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook
+from auto_compact_settings import (CompactSettings, DEFAULT_THRESHOLD,
+                                   load_settings, parse_threshold, save_settings,
+                                   settings_path)
 
 PORT = 9333
 POLL_MS = 400
@@ -118,6 +121,14 @@ STATS_EXPR = ("(()=>{const h=window.__codexRetryHook;"
               "return h?JSON.stringify({version:h.version||null,stats:h.stats(),log:h.log().slice(-6)}):null;})()")
 
 
+def compact_expr(settings):
+    """向已注入的 hook 同步设置。旧 hook 没有接口时安全返回 null。"""
+    enabled = 'true' if settings.enabled else 'false'
+    return ("(()=>{const h=window.__codexRetryHook;"
+            f"if(!h||typeof h.setAutoCompact!=='function')return null;"
+            f"return h.setAutoCompact({enabled},{settings.threshold});}})()")
+
+
 async def cdp_eval(session, target, expr):
     async with session.ws_connect(target['webSocketDebuggerUrl'],
                                   max_msg_size=0, timeout=15) as ws:
@@ -153,6 +164,12 @@ class Worker(threading.Thread):
         # 改成數 log 裡不重複的 click 行。
         self.seen_clicks = set()
         self.expected_version = hook_version(hook_src())
+        try:
+            self.compact_settings = load_settings(settings_path())
+        except (OSError, ValueError) as e:
+            self.compact_settings = CompactSettings()
+            self.say('log', line=f'自动压缩设置读取失败，已使用默认值：{e}')
+        self.compact_settings_path = settings_path()
 
     def say(self, kind, **kw):
         self.out.put(dict(kind=kind, **kw))
@@ -238,6 +255,19 @@ class Worker(threading.Thread):
                     except Exception as e:
                         self.say('state', state='error', msg=f'啟動/注入失敗: {e}')
                         self.say('log', line=f'{type(e).__name__}: {e}')
+                elif isinstance(c, tuple) and c and c[0] == 'compact-settings':
+                    try:
+                        settings = CompactSettings(bool(c[1]), int(c[2]))
+                        save_settings(self.compact_settings_path, settings)
+                        self.compact_settings = settings
+                        await self.apply_compact_settings(s)
+                        self.say('compact-settings', enabled=settings.enabled,
+                                 threshold=settings.threshold, applied=True)
+                    except (OSError, ValueError, TypeError) as e:
+                        self.say('log', line=f'自动压缩设置保存失败：{e}')
+                        self.say('compact-settings', enabled=self.compact_settings.enabled,
+                                 threshold=self.compact_settings.threshold, applied=False,
+                                 error=str(e))
                 await self.do_poll(s)
                 if not self.exe:                # 之後才安裝的話也能接上
                     self.exe = await asyncio.get_running_loop().run_in_executor(
@@ -271,6 +301,7 @@ class Worker(threading.Thread):
                         return
                     if await cdp_install(s, t, src, force=False):
                         self.injected.add(t['id'])
+                        await self.apply_compact_target(s, t)
                         self.say('log', line='新窗口已补上当前版本脚本')
                 except Exception as e:
                     self.say('log', line=f'新窗口注入失败：{e}')
@@ -383,11 +414,24 @@ class Worker(threading.Thread):
                 if await cdp_install(s, t, src):
                     ok += 1
                     self.injected.add(t['id'])
+                    await self.apply_compact_target(s, t)
             except Exception as e:
                 self.say('log', line=f'{str(t.get("url", "?"))[:38]}: {e}')
         self.say('log', line=f'注入 {ok} 個視窗成功' if ok else '注入失敗')
         if not ok:
             self.say('state', state='error', msg='注入失敗')
+
+    async def apply_compact_target(self, session, target):
+        try:
+            await cdp_eval(session, target, compact_expr(self.compact_settings))
+        except Exception as e:
+            # 旧版 hook 在更新前没有设置接口，不影响注入和重试功能。
+            self.say('log', line=f'自动压缩设置尚未接入当前窗口：{e}')
+
+    async def apply_compact_settings(self, session):
+        for target in page_targets():
+            if target.get('id') in self.injected:
+                await self.apply_compact_target(session, target)
 
 
 COLORS = {'off': '#9aa0a6', 'busy': '#e8a33d', 'outdated': '#e8a33d', 'on': '#2ecc71', 'error': '#e74c3c'}
@@ -400,7 +444,7 @@ def build(root, worker):
     import tkinter as tk
     root.title('Codex 自動重試')
     root.configure(bg='#16181d')
-    root.geometry('420x340')
+    root.geometry('420x470')
     root.resizable(False, False)
 
     tk.Label(root, text='Codex 自動重試', bg='#16181d', fg='#e8eaed',
@@ -423,6 +467,51 @@ def build(root, worker):
     clicks.pack()
     versionlbl = tk.Label(root, text='脚本版本：待检测', bg='#16181d', fg='#8a9099', font=('Consolas', 8))
     versionlbl.pack()
+
+    # 自动压缩由本地配置保存，启动器和原生适配器可以读取同一份设置。
+    compact = tk.LabelFrame(root, text='按轮次自动压缩', bg='#16181d', fg='#e8eaed',
+                            font=(FONT, 10, 'bold'), bd=1, relief='groove')
+    compact.pack(fill='x', padx=14, pady=(8, 6))
+    enabled_var = tk.BooleanVar(value=worker.compact_settings.enabled)
+    threshold_var = tk.StringVar(value=str(worker.compact_settings.threshold))
+    tk.Checkbutton(compact, text='达到阈值后自动压缩（关闭时也关闭 100 轮兜底）',
+                   variable=enabled_var, bg='#16181d', fg='#e8eaed',
+                   activebackground='#16181d', activeforeground='#e8eaed',
+                   selectcolor='#232730', anchor='w').pack(fill='x', padx=8, pady=(5, 2))
+    compact_row = tk.Frame(compact, bg='#16181d')
+    compact_row.pack(fill='x', padx=8, pady=(1, 6))
+    tk.Label(compact_row, text='压缩轮次（1–99）', bg='#16181d', fg='#c5cad1',
+             font=(FONT, 9)).pack(side='left')
+    threshold = tk.Spinbox(compact_row, from_=1, to=99, width=5, textvariable=threshold_var,
+                           justify='center', bg='#0f1114', fg='#e8eaed',
+                           insertbackground='#e8eaed', buttonbackground='#3b82f6',
+                           relief='flat', font=('Consolas', 10))
+    threshold.pack(side='left', padx=(8, 4))
+    for value in ('95', '99'):
+        tk.Button(compact_row, text=value, width=3, relief='flat', bd=0,
+                  bg='#303744', fg='#e8eaed', activebackground='#3b82f6',
+                  command=lambda v=value: threshold_var.set(v)).pack(side='left', padx=2)
+    compact_save = tk.Button(compact_row, text='保存', width=6, relief='flat', bd=0,
+                             bg='#3b82f6', fg='white', activebackground='#2f6fd0')
+    compact_save.pack(side='right')
+    initial_mode = '已开启' if worker.compact_settings.enabled else '已关闭'
+    compact_status = tk.Label(compact,
+                              text=f'{initial_mode}，每 {worker.compact_settings.threshold} 轮自动压缩',
+                              bg='#16181d',
+                              fg='#8a9099', font=(FONT, 8), anchor='w')
+    compact_status.pack(fill='x', padx=8, pady=(0, 5))
+
+    def save_compact_from_ui():
+        try:
+            threshold_value = parse_threshold(threshold_var.get())
+        except ValueError as e:
+            compact_status.configure(text=str(e), fg='#e74c3c')
+            return
+        enabled_value = bool(enabled_var.get())
+        worker.cmd.put(('compact-settings', enabled_value, threshold_value))
+        compact_status.configure(text='正在应用设置…', fg='#e8a33d')
+
+    compact_save.configure(command=save_compact_from_ui)
 
     btn = tk.Button(root, text='一鍵注入', bg='#3b82f6', fg='white',
                     activebackground='#2f6fd0', activeforeground='white',
@@ -476,6 +565,15 @@ def build(root, worker):
                             put(line)
                 elif m['kind'] == 'log':
                     put(m['line'])
+                elif m['kind'] == 'compact-settings':
+                    enabled_var.set(bool(m.get('enabled')))
+                    threshold_var.set(str(m.get('threshold', DEFAULT_THRESHOLD)))
+                    if m.get('applied'):
+                        mode = '已开启' if m.get('enabled') else '已关闭'
+                        compact_status.configure(text=f'{mode}，每 {m.get("threshold")} 轮自动压缩',
+                                                 fg='#2ecc71')
+                    else:
+                        compact_status.configure(text=m.get('error', '设置应用失败'), fg='#e74c3c')
         except queue.Empty:
             pass
         root.after(POLL_MS, pump)
@@ -483,7 +581,9 @@ def build(root, worker):
     pump.seen = set()
     root.after(POLL_MS, pump)
     ui.update({'status': status, 'btn': btn, 'clicks': clicks,
-               'path': pathlbl, 'version': versionlbl, 'pump': pump, 'put': put})
+               'path': pathlbl, 'version': versionlbl, 'pump': pump, 'put': put,
+               'compact_enabled': enabled_var, 'compact_threshold': threshold_var,
+               'compact_status': compact_status, 'compact_save': compact_save})
     return ui
 
 
@@ -491,6 +591,17 @@ def selftest():
     import tkinter as tk
     assert os.path.exists(os.path.join(res_dir(), 'codex-retry-hook.js')), '少了 hook js'
     assert len(hook_src()) > 500, 'hook js 太短，可能是空檔'
+    assert CompactSettings().threshold == DEFAULT_THRESHOLD
+    assert CompactSettings().enabled is False
+    assert parse_threshold('1') == 1
+    assert parse_threshold('99') == 99
+    for invalid in ('0', '100'):
+        try:
+            parse_threshold(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'非法压缩轮次未被拒绝：{invalid}')
     expected = hook_version(hook_src())
     w = Worker()
     try:

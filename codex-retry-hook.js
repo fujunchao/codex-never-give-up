@@ -280,6 +280,30 @@
   const TPL_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天
   const TPL_MAX_BYTES = 200_000; // localStorage 別塞爆
 
+  // 自动压缩设置。默认关闭，避免升级后改变现有重试工具的行为。
+  // rounds 代表一个会话中已完成的模型回合数，允许 1 到 99。
+  const AUTO_COMPACT_KEY = "codexRetryHook.autoCompact.v1";
+  const AUTO_COMPACT_DEFAULT_ROUNDS = 95;
+  function normalizeAutoCompactSettings(value) {
+    const source = value && typeof value === "object" ? value : {};
+    const enabled = source.enabled === true;
+    const rounds = Number.isInteger(source.rounds) && source.rounds >= 1 && source.rounds <= 99
+      ? source.rounds : AUTO_COMPACT_DEFAULT_ROUNDS;
+    return { enabled, rounds };
+  }
+
+  function isSessionTurnLimitError(error) {
+    if (!error || typeof error !== "object") return false;
+    const code = [error.code, error.type, error.codexErrorInfo]
+      .filter(value => typeof value === "string")
+      .join(" ")
+      .toLowerCase();
+    if (code === "session_turn_limit_exceeded" || code === "sessionturnlimitexceeded"
+        || code.includes("session_turn_limit_exceeded")) return true;
+    const message = typeof error.message === "string" ? error.message : "";
+    return /session[_ ]turn[_ ]limit[_ ]exceeded|reached\s+100\s+model\s+turns/i.test(message);
+  }
+
   // 純函式：留最近的、丟過期的、超量就砍舊的
   function pruneTemplates(entries, nowMs, max, ttlMs) {
     return entries
@@ -309,7 +333,7 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-12-23.codex-26.1218-v1";
+  const HOOK_VERSION = "2026-12-23.codex-26.1218-v2";
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
   // 26.1106 的宿主会把大消息拆成 token 分片，window message 不再总是完整信封。
@@ -586,6 +610,10 @@
         TEMPLATE_FIELDS,
         TPL_MAX,
         TPL_TTL_MS,
+        AUTO_COMPACT_KEY,
+        AUTO_COMPACT_DEFAULT_ROUNDS,
+        normalizeAutoCompactSettings,
+        isSessionTurnLimitError,
         HOOK_VERSION,
         HOST_CHUNK_MARKER,
         makeHostMessageDecoder,
@@ -633,6 +661,125 @@
   }
 
   let stopped = false;
+  function loadAutoCompactState() {
+    try {
+      const raw = localStorage.getItem(AUTO_COMPACT_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      const settings = normalizeAutoCompactSettings(parsed);
+      const counts = new Map();
+      if (parsed && parsed.counts && typeof parsed.counts === "object") {
+        for (const [threadId, count] of Object.entries(parsed.counts)) {
+          if (/^[0-9a-f-]{8,80}$/i.test(threadId) && Number.isInteger(count) && count >= 0)
+            counts.set(threadId, Math.min(count, 999));
+        }
+      }
+      return { settings, counts };
+    } catch {
+      return { settings: normalizeAutoCompactSettings(null), counts: new Map() };
+    }
+  }
+  const autoCompactState = loadAutoCompactState();
+  let autoCompactSettings = autoCompactState.settings;
+  const autoCompactCounts = autoCompactState.counts;
+  const autoCompactPending = new Set();
+  const autoCompactFailed = new Set();
+  const autoCompactTimers = new Map();
+  function saveAutoCompactState() {
+    try {
+      const counts = {};
+      for (const [threadId, count] of autoCompactCounts) counts[threadId] = count;
+      localStorage.setItem(AUTO_COMPACT_KEY, JSON.stringify({ ...autoCompactSettings, counts }));
+    } catch {
+      // localStorage 不可用时仍保留当前窗口内存中的配置和计数。
+    }
+  }
+  function autoCompactStatus() {
+    return {
+      enabled: autoCompactSettings.enabled,
+      rounds: autoCompactSettings.rounds,
+      counts: Object.fromEntries(autoCompactCounts),
+    };
+  }
+  function setAutoCompact(enabledOrSettings, rounds) {
+    const incoming = enabledOrSettings && typeof enabledOrSettings === "object"
+      ? enabledOrSettings : { enabled: enabledOrSettings, rounds };
+    const settings = normalizeAutoCompactSettings({
+      enabled: incoming.enabled,
+      rounds: incoming.rounds,
+    });
+    if (incoming.rounds !== undefined &&
+        !(Number.isInteger(incoming.rounds) && incoming.rounds >= 1 && incoming.rounds <= 99)) {
+      throw new RangeError("压缩轮次必须是 1 到 99 之间的整数");
+    }
+    autoCompactSettings = settings;
+    if (!settings.enabled) {
+      for (const timer of autoCompactTimers.values()) clearTimeout(timer);
+      autoCompactTimers.clear();
+      autoCompactPending.clear();
+    }
+    saveAutoCompactState();
+    note(`按轮次自动压缩 ${settings.enabled ? "已启用" : "已关闭"}（${settings.rounds} 轮）`);
+    return autoCompactStatus();
+  }
+  function resetAutoCompactCount(threadId) {
+    if (!threadId) return;
+    autoCompactCounts.delete(threadId);
+    autoCompactFailed.delete(threadId);
+    saveAutoCompactState();
+  }
+  function autoCompactCount(threadId) {
+    return autoCompactCounts.get(threadId) || 0;
+  }
+  function isContextCompaction(params) {
+    if (!params) return false;
+    if (params.item?.type === "contextCompaction") return true;
+    return Array.isArray(params.turn?.items) &&
+      params.turn.items.some(item => item?.type === "contextCompaction");
+  }
+  function scheduleAutoCompact(threadId, reason, force = false) {
+    if (stopped || !autoCompactSettings.enabled || !threadId) return false;
+    if (autoCompactPending.has(threadId) || autoCompactFailed.has(threadId)) return false;
+    if (!force && autoCompactCount(threadId) < autoCompactSettings.rounds) return false;
+    const oldTimer = autoCompactTimers.get(threadId);
+    if (oldTimer) clearTimeout(oldTimer);
+    const timer = setTimeout(async () => {
+      autoCompactTimers.delete(threadId);
+      if (stopped || !autoCompactSettings.enabled || autoCompactPending.has(threadId)
+          || autoCompactFailed.has(threadId)) return;
+      autoCompactPending.add(threadId);
+      try {
+        // 这是 app-server 原生压缩 RPC，不向模型伪造一条 turn/start。
+        const result = await rpc("thread/compact/start", { threadId }, 15000);
+        if (result == null || stopped || !autoCompactSettings.enabled) {
+          autoCompactFailed.add(threadId);
+          note(`自动压缩失败（${threadId.slice(0, 8)}）：请手动执行 /compact`);
+          return;
+        }
+        resetAutoCompactCount(threadId);
+        note(`自动压缩已启动（${threadId.slice(0, 8)}，${reason}）`);
+      } catch {
+        autoCompactFailed.add(threadId);
+        note(`自动压缩请求异常（${threadId.slice(0, 8)}）：请手动执行 /compact`);
+      } finally {
+        autoCompactPending.delete(threadId);
+      }
+    }, 250);
+    autoCompactTimers.set(threadId, timer);
+    return true;
+  }
+  function recordAutoCompactTurn(threadId, params) {
+    if (!autoCompactSettings.enabled || !threadId) return;
+    if (isContextCompaction(params)) {
+      resetAutoCompactCount(threadId);
+      return;
+    }
+    if (params?.turn?.status !== "completed") return;
+    const count = autoCompactCount(threadId) + 1;
+    autoCompactCounts.set(threadId, count);
+    saveAutoCompactState();
+    scheduleAutoCompact(threadId, `${count}/${autoCompactSettings.rounds} 轮`);
+  }
+
   const brain = makeBrain(CFG);
   const log = [];
   const lastWhy = new Map(); // key -> 上次記過的理由，一樣就不重複記
@@ -735,6 +882,14 @@
         msg: (p.error && p.error.message) || "",
         handled: false,
       });
+      // 会话达到 100 轮时，服务端通常不会附带普通的 turn/completed。
+      // 只在结构化错误或稳定的错误文本命中时触发，且仍受自动压缩开关控制。
+      if (!p.willRetry && isSessionTurnLimitError({
+        code: p.error?.code, type: p.error?.type, codexErrorInfo: kind,
+        message: p.error?.message,
+      })) {
+        scheduleAutoCompact(p.threadId, "会话达到服务端轮次上限", true);
+      }
       // 決策：cfg.retry 可能是 true / false / "auto"（未說明的錯誤，看訊息）
       const decision = decideRetry(cfg, kind, threads.get(p.threadId));
       const short = p.threadId.slice(0, 8);
@@ -770,13 +925,23 @@
         }, 2500);
         schedule();
       }
-    } else if (d.method === "turn/started" || d.method === "turn/completed") {
+    } else if (d.method === "turn/started" || d.method === "turn/completed"
+               || d.method === "thread/compacted" || d.method === "item/started"
+               || d.method === "item/completed") {
       const tid = p.threadId;
+      if (!tid) return;
       const state = threads.get(tid);
       if (d.method === "turn/started") {
+        autoCompactFailed.delete(tid);
         threads.delete(tid);
         // 新版的出站设置事件不再可靠，上一回合的缓存不能用于新回合。
         if (templates.delete(tid)) saveTemplates();
+      } else if (d.method === "turn/completed") {
+        recordAutoCompactTurn(tid, p);
+        if (state && p.turn?.status !== "failed" && (!p.turn?.id || p.turn.id === state.turnId))
+          threads.delete(tid);
+      } else if (d.method === "thread/compacted" || isContextCompaction(p)) {
+        resetAutoCompactCount(tid);
       } else if (state && p.turn?.status !== "failed" && (!p.turn?.id || p.turn.id === state.turnId)) {
         threads.delete(tid);
       }
@@ -1076,6 +1241,11 @@
       RECOVER.enabled = !!v;
       note("模板救援 " + (v ? "啟用" : "停用"));
     },
+    // 轮次自动压缩设置。可传 (enabled, rounds) 或 {enabled, rounds}。
+    setAutoCompact,
+    autoCompactStatus,
+    // GUI 和诊断脚本都可用这个别名读取当前设置。
+    getAutoCompactStatus: autoCompactStatus,
     recoverTemplate, // 手動救單一 thread（診斷用，例如 recoverTemplate('01a1...')）
     // 手動立刻重試某個 thread（救急/驗證用）：走跟自動路徑完全一樣的邏輯
     async retryNow(threadId) {
@@ -1093,6 +1263,9 @@
       stopped = true;
       backgroundSend = false;
       RECOVER.enabled = false;
+      for (const timer of autoCompactTimers.values()) clearTimeout(timer);
+      autoCompactTimers.clear();
+      autoCompactPending.clear();
       hostDecoder.clear();
       for (const cancel of pendingCalls) cancel();
       clearInterval(timer);

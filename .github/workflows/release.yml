@@ -46,6 +46,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p 'test_*.py' -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 设置模块独立自检，保证默认值和 1–99 边界随发布校验
+          python auto_compact_settings.py --selftest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python codex_retry_gui.pyw --selftest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python alternatives/patch-codex-retry.py --selftest
@@ -90,7 +93,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          body_path: docs/releases/${{ github.ref_name }}.md
+          # 使用内联说明，避免新标签尚未创建同名 docs/releases 文件时发布失败。
+          body: |
+            Windows EXE build for `${{ github.ref_name }}`.
+
+            下载 `codex-never-give-up.exe`，并使用同目录的 `SHA256SUMS.txt` 校验文件完整性。
           files: |
             dist/codex-never-give-up.exe
             dist/SHA256SUMS.txt
