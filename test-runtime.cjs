@@ -13,7 +13,9 @@ const SETTINGS = {
   personality: 'friendly',
   service_tier: 'default',
 };
-const ROLLOUT = JSON.stringify({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: SETTINGS } });
+const SECOND_THREAD = 'bbbbbbbb-aaaa-bbbb-cccc-aaaaaaaaaaaa';
+const LIMITED = { responseTooManyFailedAttempts: { httpStatusCode: 429 } };
+const LIMIT_KEY = 'ipc:responseTooManyFailedAttempts';
 
 function chunkMessage(message, transferId, { stringReferences = false, referenceMinLength = 0, chunkSize = 19 } = {}) {
   const tokens = [];
@@ -56,12 +58,14 @@ function chunkMessage(message, transferId, { stringReferences = false, reference
 }
 
 function createRuntime({ chunked = true, chunkedThread = false, directInput = true,
-                         settings = SETTINGS, responseDelay = 0 } = {}) {
+                         settings = SETTINGS, responseDelay = 0, startDelay = 0,
+                         startOutcome = 'success', rejectRead = false, importModuleDynamically } = {}) {
   let clock = 1_000_000;
   let nextId = 0;
   const listeners = new Map();
   const timers = new Map();
   const requests = [];
+  const startTimes = [];
   const stored = new Map();
   function addEventListener(type, handler) {
     if (!listeners.has(type)) listeners.set(type, new Set());
@@ -79,10 +83,11 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
     sendMessageFromView(message) {
       requests.push(message);
       if (message.type === 'mcp-request' && message.request.method === 'thread/read') {
+        if (rejectRead) return Promise.reject(new Error('"mcp-request" is not implemented in Electron.'));
         const sharedLongString = chunkedThread ? 'x'.repeat(524_289) : undefined;
         const response = { type: 'mcp-response', message: {
           id: message.request.id,
-          result: { thread: { id: THREAD_ID, cwd: settings.cwd, path: 'C:\\sessions\\rollout.jsonl',
+          result: { thread: { id: message.request.params.threadId, cwd: settings.cwd, path: 'C:\\sessions\\rollout.jsonl',
             environments: [{ cwd: settings.cwd }], canAcceptDirectInput: directInput,
             ...(chunkedThread ? { retainedInstructions: sharedLongString, repeatedInstructions: sharedLongString } : {}) } },
         } };
@@ -98,6 +103,16 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
         } } };
         const packets = chunked ? chunkMessage(response, message.request.id) : [response];
         packets.forEach((data, index) => schedule(() => emit('message', { data }), responseDelay + index));
+      } else if (message.type === 'mcp-request' && message.request.method === 'turn/start') {
+        startTimes.push(clock);
+        const id = message.request.id;
+        // 传输层异步拒绝、服务端明确拒绝、接收后未返回结果是三种不同情况。
+        if (startOutcome === 'reject') return Promise.reject(new Error('transport unavailable'));
+        if (startOutcome === 'silent') return Promise.resolve();
+        const reply = startOutcome === 'error'
+          ? { id, error: { code: -32602, message: 'invalid parameters' } }
+          : { id, result: { turn: { id: 'started-' + id, status: 'inProgress' } } };
+        schedule(() => emit('message', { data: { type: 'mcp-response', hostId: 'local', message: reply } }), startDelay);
       }
       // 新版应用以 start / chunk / end 分片传回大文件，旧脚本因此误判没有响应。
       return Promise.resolve();
@@ -105,6 +120,7 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
   };
   const context = vm.createContext({
     window,
+    Symbol, // 与宿主共用 Symbol.dispose，模拟桌面版对直接回包的释放约定。
     document: { addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [], documentElement: {} },
     localStorage: { getItem: key => stored.get(key) || null, setItem: (key, value) => stored.set(key, value) },
     MutationObserver: class { observe() {} disconnect() {} },
@@ -122,16 +138,20 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
     TextDecoder,
     Uint8Array,
   });
-  vm.runInContext(fs.readFileSync(require.resolve('./codex-retry-hook.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(require.resolve('./codex-retry-hook.js'), 'utf8'), context, { importModuleDynamically });
   return {
     hook: window.__codexRetryHook,
+    window,
     requests,
+    startTimes,
+    starts: () => requests.filter(m => m.request?.method === 'turn/start'),
+    document: context.document,
     emit,
     async advance(duration) {
       const end = clock + duration;
       for (let i = 0; i < 200; i++) {
         // 清空 Promise 链，再运行下一笔计时器；不需要真实等待。
-        for (let j = 0; j < 12; j++) await Promise.resolve();
+        await new Promise(resolve => setImmediate(resolve));
         const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
         if (!next || next[1].at > end) { clock = end; return; }
         timers.delete(next[0]);
@@ -143,27 +163,200 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
   };
 }
 
+function fail(runtime, { threadId = THREAD_ID, turnId = TURN_ID, errorKind = LIMITED,
+                         errorMessage = 'last status: 429 Too Many Requests', willRetry = false, chunkedError = false } = {}) {
+  const notification = { type: 'mcp-notification', method: 'error', params: {
+    threadId, turnId, willRetry,
+    error: { message: errorMessage, codexErrorInfo: errorKind },
+  } };
+  const packets = chunkedError ? chunkMessage(notification, 'error-transfer') : [notification];
+  packets.forEach(data => runtime.emit('message', { data }));
+}
+
+function newTurn(runtime) {
+  runtime.emit('message', { data: { type: 'mcp-notification', method: 'turn/started', params: {
+    threadId: THREAD_ID, turn: { id: 'next-turn', status: 'inProgress' },
+  } } });
+}
+
 async function replay({ chunked = true, chunkedThread = false, chunkedError = false, willRetry = false,
                         directInput = true, errorKind = 'rateLimitExceeded', errorMessage = RATE_ERROR,
                         settings = SETTINGS } = {}) {
   const runtime = createRuntime({ chunked, chunkedThread, directInput, settings });
-  const notification = { type: 'mcp-notification', method: 'error', params: {
-    threadId: THREAD_ID, turnId: TURN_ID, willRetry: false,
-    error: { message: errorMessage, codexErrorInfo: errorKind },
-  } };
-  notification.params.willRetry = willRetry;
-  const packets = chunkedError ? chunkMessage(notification, 'error-transfer') : [notification];
-  packets.forEach(data => runtime.emit('message', { data }));
+  fail(runtime, { errorKind, errorMessage, willRetry, chunkedError });
   await runtime.advance(60_000);
-  const starts = runtime.requests.filter(message => message.type === 'mcp-request' && message.request.method === 'turn/start');
-  return { runtime, starts };
+  return { runtime, starts: runtime.starts() };
+}
+
+async function testDelivery() {
+  const rejected = createRuntime({ rejectRead: true });
+  fail(rejected);
+  await rejected.advance(3000);
+  assert.ok(rejected.hook.log().some(line => line.includes('not implemented')),
+    '应立即记录模板读取被拒的原因，不能等待八秒后误报超时');
+  assert.equal(rejected.starts().length, 0);
+
+  const delayed = createRuntime({ startDelay: 2000, chunked: false });
+  fail(delayed);
+  await delayed.advance(3000);
+  assert.equal(delayed.starts().length, 1);
+  delayed.emit('message', { data: { type: 'mcp-response', message: { id: 'unrelated', result: { turn: { id: 'other' } } } } });
+  await delayed.advance(100);
+  assert.equal(delayed.hook.stats()[LIMIT_KEY], undefined, '其他请求的响应不能作为发送成功的依据');
+  assert.ok(!delayed.hook.threads()[THREAD_ID]?.handled, '尚未确认时不能标记已处理');
+  await delayed.advance(2000);
+  assert.equal(delayed.hook.stats()[LIMIT_KEY]?.n, 1, '收到匹配的成功响应后计数一次');
+
+  for (const outcome of ['reject', 'error', 'silent']) {
+    const runtime = createRuntime({ startOutcome: outcome, chunked: false });
+    fail(runtime);
+    await runtime.advance(90_000);
+    assert.ok(runtime.starts().length >= 1, outcome + ' 必须实际尝试启动回合');
+    assert.equal(runtime.hook.stats()[LIMIT_KEY], undefined, outcome + ' 不能算发送成功');
+    if (outcome === 'silent') {
+      assert.equal(runtime.starts().length, 1, '未能确认发送结果时禁止自动重复提交');
+    } else {
+      assert.ok(!runtime.hook.threads()[THREAD_ID]?.handled, outcome + ' 不能标记为已处理');
+    }
+  }
+  console.log('ok  (读取被拒、回合发送延迟、异步拒绝、服务端错误与结果未知)');
+}
+
+async function testThreadIsolation() {
+  const runtime = createRuntime({ chunked: false });
+  fail(runtime);
+  fail(runtime, { threadId: SECOND_THREAD });
+  let clicks = 0;
+  runtime.document.querySelectorAll = () => [{
+    offsetParent: {}, innerText: '重试', click() { clicks++; },
+    '__reactFiber$test': { memoizedProps: { id: 'localConversation.serverOverloaded.retry' } },
+  }];
+  runtime.hook.sweep();
+  runtime.document.querySelectorAll = () => [];
+  newTurn(runtime);
+  await runtime.advance(60_000);
+  assert.equal(clicks, 1, '当前会话只点击一次');
+  assert.deepEqual(runtime.starts().map(m => m.request.params.threadId), [SECOND_THREAD],
+    '当前会话点击重试不能取消另一个会话的后台任务');
+
+  const noEffect = createRuntime({ chunked: false });
+  let attempts = 0;
+  const button = {
+    offsetParent: {}, innerText: '重试', click() { attempts++; },
+    '__reactFiber$test': { memoizedProps: {
+      id: 'localConversation.serverOverloaded.retry', target: { threadKey: { threadId: THREAD_ID } }, turnId: TURN_ID,
+    } },
+  };
+  noEffect.document.querySelectorAll = selector => selector.startsWith('button') ? [button] : [];
+  fail(noEffect);
+  await noEffect.advance(1800);
+  noEffect.hook.sweep();
+  await noEffect.advance(5000);
+  assert.equal(attempts, 1, '同一错误的按钮已点击，等待回合启动时不能反复点击');
+  assert.equal(noEffect.starts().length, 1, '点击后未启动回合且会话空闲时，仍应后台接手');
+
+  for (const change of ['新回合开始', '配额耗尽']) {
+    const pending = createRuntime({ responseDelay: 100, chunked: false });
+    fail(pending);
+    await pending.advance(2510);
+    assert.equal(pending.requests[0]?.request.method, 'thread/read', '变更必须发生在读取模板期间');
+    if (change === '新回合开始') newTurn(pending);
+    else fail(pending, { errorKind: 'usageLimitExceeded' });
+    await pending.advance(60_000);
+    assert.equal(pending.starts().length, 0, change + '后必须取消过期重试');
+  }
+  console.log('ok  (前台按钮不影响后台会话，读取期间新回合与永久错误均取消过期任务)');
+}
+
+async function testLimits() {
+  const concurrent = createRuntime({ chunked: false, responseDelay: 100 });
+  fail(concurrent);
+  await concurrent.advance(25);
+  fail(concurrent, { threadId: SECOND_THREAD });
+  await concurrent.advance(60_000);
+  const times = concurrent.startTimes;
+  assert.equal(times.length, 2, '两个会话都必须发起一次重试');
+  assert.ok(times[1] - times[0] >= 1500, '并发恢复模板后实际发送间隔仍应至少 1500 毫秒');
+  assert.equal(concurrent.hook.stats()[LIMIT_KEY]?.n, 2, '并发恢复的两次发送必须分别计数');
+
+  const limited = createRuntime({ chunked: false });
+  for (let i = 0; i < 6; i++) {
+    fail(limited, { errorKind: 'other', turnId: 'unknown-' + i });
+    await limited.advance(31_000);
+  }
+  assert.equal(limited.starts().length, 5, '未知错误最多重试五次');
+  await limited.advance(60_000);
+  assert.equal(limited.starts().length, 5, '达到上限后不能继续排队等计数重置');
+  console.log('ok  (并发实际发送间隔、计数与未知错误上限)');
+}
+
+async function testTemplateRefresh() {
+  const settings = { ...SETTINGS };
+  const changed = createRuntime({ settings, chunked: false });
+  fail(changed);
+  await changed.advance(8000);
+  assert.equal(changed.starts()[0]?.request.params.collaborationMode.mode, 'plan');
+  newTurn(changed);
+  settings.collaboration_mode = { mode: 'default', settings: { model: 'changed-model' } };
+  settings.service_tier = 'flex';
+  fail(changed, { turnId: 'next-turn', errorKind: 'flexUnavailable' });
+  await changed.advance(35_000);
+  const refreshed = changed.starts()[1]?.request.params;
+  assert.equal(refreshed?.collaborationMode.mode, 'default', '新回合应使用更改后的协作模式');
+  assert.equal(refreshed.collaborationMode.settings.model, 'changed-model');
+  assert.equal(refreshed.serviceTier, 'flex', '新回合不得复用旧模板的服务层级');
+
+  const child = createRuntime({ directInput: false });
+  child.hook.setMinimalFallback(true);
+  fail(child);
+  await child.advance(60_000);
+  assert.equal(child.starts().length, 0, '最小参数退路也不得向禁止直接输入的子代理发送请求');
+  const cached = createRuntime({ directInput: false });
+  cached.emit('codex-message-from-view', { detail: { type: 'mcp-request', hostId: 'local',
+    request: { method: 'turn/start', params: { threadId: THREAD_ID, collaborationMode: SETTINGS.collaboration_mode } } } });
+  fail(cached);
+  await cached.advance(60_000);
+  assert.equal(cached.starts().length, 0, '有缓存模板时也要检查会话是否允许直接输入');
+  console.log('ok  (刷新新回合的模型、模式和服务层级，最小参数退路跳过子代理)');
+}
+
+function testStringReferences() {
+  const { makeHostMessageDecoder, HOST_CHUNK_MARKER } = require('./codex-retry-hook.js');
+  const errors = [];
+  const decoder = makeHostMessageDecoder({ onError: message => errors.push(message) });
+  const original = { first: '第一段字符串', second: '第二段字符串', copy: ['第二段字符串', '第一段字符串', '第一段字符串'] };
+  const packets = chunkMessage(original, 'references', { stringReferences: true, chunkSize: 2 });
+  assert.equal(packets.flatMap(packet => packet.tokens || []).filter(t => t.type === 'string-ref').length, 3);
+  const result = packets.map(packet => decoder.read(packet)).at(-1);
+  assert.deepEqual(result, original, '引用必须按标识还原原值，支持交叉与重复引用');
+  assert.equal(errors.length, 0);
+
+  function reject(transferId, tokens) {
+    const before = errors.length;
+    const base = { marker: HOST_CHUNK_MARKER, transferId };
+    decoder.read({ ...base, kind: 'start', sequence: 0 });
+    decoder.read({ ...base, kind: 'chunk', sequence: 1, tokens });
+    assert.equal(errors.length, before + 1, transferId + ' 必须报错');
+    assert.equal(decoder.pending(), 0, transferId + ' 必须释放分片缓存');
+  }
+  const define = id => [{ type: 'string-start', target: 'value' }, { type: 'string-chunk', value: '值' },
+    { type: 'string-end', id }];
+  reject('cross-transfer', [{ type: 'string-ref', id: 0 }]);
+  assert.match(errors[0], /字符串引用无效/);
+  reject('duplicate', [{ type: 'array-start' }, ...define(0), ...define(0)]);
+  for (const id of [-1, 0.5, '0', Number.MAX_SAFE_INTEGER + 1]) {
+    reject('invalid-id-' + id, define(id));
+    reject('invalid-ref-' + id, [{ type: 'array-start' }, ...define(0), { type: 'string-ref', id }]);
+  }
+  console.log('ok  (字符串引用值还原、传输隔离、重复和非法标识丢弃)');
 }
 
 async function main() {
-  const referencePackets = chunkMessage({ first: 'same value', second: 'same value' }, 'string-reference-check',
-    { stringReferences: true, referenceMinLength: 1 });
-  assert.ok(referencePackets.some(packet => packet.tokens?.some(token => token.type === 'string-ref')),
-    '回归样本必须包含 string-ref');
+  testStringReferences();
+  await testDelivery();
+  await testThreadIsolation();
+  await testLimits();
+  await testTemplateRefresh();
 
   const { runtime, starts } = await replay();
   if (starts.length !== 1) console.log(JSON.stringify({ retryCount: starts.length, log: runtime.hook.log().slice(-8) }, null, 2));
@@ -174,7 +367,13 @@ async function main() {
   console.log('ok  (回放实际令牌限流：分片文件恢复模板，自动重试一次，保留模型和计划模式)');
 
   assert.equal((await replay({ chunked: false })).starts.length, 1, '旧版完整消息仍然兼容');
-  assert.equal((await replay({ chunkedThread: true, chunkedError: true })).starts.length, 1, '带字符串引用的 thread/read 和分片错误通知都能识别');
+  const combined = await replay({ chunkedThread: true, chunkedError: true, errorKind: LIMITED,
+    errorMessage: 'exceeded retry limit, last status: 429 Too Many Requests' });
+  assert.equal(combined.starts.length, 1, '对象形式的 429 加字符串引用分片必须只重试一次');
+  const mode = combined.starts[0].request.params.collaborationMode;
+  assert.equal(mode.mode, 'plan');
+  assert.equal(mode.settings.model, 'gpt-6.1-sol');
+  assert.equal(combined.runtime.hook.stats()[LIMIT_KEY]?.n, 1, '匹配的回合响应必须确认成功');
   console.log('ok  (完整消息兼容；分片通知、含 string-ref 的 thread/read、fs/readFile 共用解码结果)');
 
   assert.equal((await replay({ willRetry: true, chunkedError: true })).starts.length, 0, 'Codex 正在重试时不能重复发起');
@@ -182,7 +381,7 @@ async function main() {
   assert.equal((await replay({ directInput: false })).starts.length, 0, '子代理会话仍然跳过');
   console.log('ok  (不抢应用自己的重试；配额错误和子代理会话仍然跳过)');
 
-  assert.equal((await replay({ errorKind: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } })).starts.length,
+  assert.equal((await replay({ errorKind: LIMITED })).starts.length,
                1, '新版对象形式的 429 终态必须被识别');
   const flex = await replay({ errorKind: 'flexUnavailable', errorMessage: 'Resource unavailable',
     chunkedError: true, settings: { ...SETTINGS, service_tier: 'flex' } });
@@ -241,14 +440,6 @@ async function main() {
   for (const packet of chunkMessage(original, 'too-large')) assert.equal(small.read(packet), null, '超过大小上限必须丢弃');
   assert.equal(small.pending(), 0);
 
-  const invalidReferences = [];
-  const strictDecoder = makeHostMessageDecoder({ onError: message => invalidReferences.push(message) });
-  strictDecoder.read({ marker: HOST_CHUNK_MARKER, kind: 'start', transferId: 'undefined-ref', sequence: 0 });
-  strictDecoder.read({ marker: HOST_CHUNK_MARKER, kind: 'chunk', transferId: 'undefined-ref', sequence: 1,
-    tokens: [{ type: 'string-ref', id: 99 }] });
-  assert.equal(strictDecoder.pending(), 0, '未定义的字符串引用必须丢弃整条消息');
-  assert.match(invalidReferences[0], /字符串引用无效/);
-
   let clock = 0;
   const expiring = makeHostMessageDecoder({ now: () => clock, ttlMs: 100 });
   expiring.read({ marker: HOST_CHUNK_MARKER, kind: 'start', transferId: 'expired', sequence: 0 });
@@ -258,4 +449,5 @@ async function main() {
   console.log('ok  (嵌套与长字符串组装；未完成、乱序、超限、过期分片丢弃并释放缓存)');
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { createRuntime, fail, THREAD_ID, LIMIT_KEY };
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

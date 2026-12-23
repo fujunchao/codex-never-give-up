@@ -10,18 +10,14 @@
 
 ## 当前版本兼容性
 
-`v1.7.0` 发布版已适配 Windows Codex MSIX `26.1215.9514.0`，内置 CLI 为
-`0.179.0`。
-当前协议中的 28 个错误均有显式分类。新版在不带 `Retry-After`
-的 HTTP 429 场景下仍可能结束回合，本工具继续接手 app-server 已明确放弃的可重试错误。
+`v1.8.0` 适配 Windows Codex MSIX `26.1218.5643.0`，内置命令行工具版本为
+`0.180.0-alpha.5`。本版修复了识别到 HTTP 429 后，旧请求通道被拒导致后台重试未启动的问题。
+后台重试收到新回合确认后才计数，结果未知时不会自动重复提交同一请求。
 
-v1.6.0 补齐四种支出上限错误分类，并检查调试端口所属进程的安装路径。GUI 会提示旧版实例，
-CLI 可用 `--force` 关闭旧进程后启动当前注册版本。本版修复 26.1215 的分片字符串引用。脚本版本为
-`2026-12-22.codex-26.1215-v1`，包含 30 个 IPC 分类和 17 条 CFG 规则。
-详见[26.1212 兼容性报告](docs/compatibility-26.1212.5555.0.md)、
-[26.1215 修复报告](docs/compatibility-26.1215.9514.0.md)和[发布说明](docs/releases/v1.7.0.md)。
+脚本版本为 `2026-12-23.codex-26.1218-v1`，覆盖当前协议的 28 种错误和 2 种旧版错误。
+详见[26.1218 兼容性报告](docs/compatibility-26.1218.5643.0.md)和[发布说明](docs/releases/v1.8.0.md)。
 
-Windows 用户可直接下载 [v1.7.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.7.0/codex-never-give-up.exe)。
+Windows 用户可直接下载 [v1.8.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.8.0/codex-never-give-up.exe)。
 替换旧 EXE 后点击“重新注入”；源码更新不会自动改变旧 EXE 内嵌的脚本。
 已有调试端口时，源码用户也可运行 `python tools/hotswap.py` 热换，无需重启 Codex。
 
@@ -129,7 +125,7 @@ app-server 的通知全部走 renderer 的 `window` `message` 事件，每則都
 
 ### 背景重送
 
-送出方向的信封（實際錄下來的，不是猜的）：
+26.1218 优先使用本地页面已加载的应用服务。下面是兼容旧版的请求格式，调用新版服务时会移除最外层的 `type` 字段。
 
 ```js
 { type: 'mcp-request', hostId: 'local', priority: 'critical', source: 'turn',
@@ -151,18 +147,9 @@ app-server 的通知全部走 renderer 的 `window` `message` 事件，每則都
 2. **所有 policy 欄位送 `null`。** 這是 app 自己重試時的實際行為，由 server 從 thread
    既有狀態去解。工具照抄，不會把 `permissions: ":danger-full-access"` 這類東西帶出去。
 
-per-thread 的 `cwd` / `collaborationMode` 等欄位，是從**該 thread 自己送過的
-`turn/start` 原封快取**下來的，不是編的。快取存在 `localStorage`
-（30 天 TTL、上限 50 筆），所以重開 app 或重載頁面都不會丟。
-
-**模板的第二個來源（26.1027 之後必要）**：那個快取是靠監聽送出方向派發的
-`codex-message-from-view` CustomEvent 抓到的。26.1027 起，renderer 把 app-server 的
-`mcp-request` 直接送進 `electronBridge.sendMessageFromView`，不再經過那條通道
-（事件本身還在，但只剩 `view-focused` / `persisted-atom-update` / `log-message` 這類
-app 內部訊息 —— 實測連續 28 則沒有一則是 `mcp-request`），所以快取會**停更**。
-沒有模板 → 背景重送永遠「無模板可抄」→ 429 就不會自動重試了。
-
-補救方式是從 app-server 自己寫的 rollout 重建：
+重试前先读取会话状态，跳过正在运行或禁止直接输入的会话。旧版可从
+`codex-message-from-view` 事件捕获本会话的工作目录、协作模式等设置。自 26.1027 起，
+该事件已无法可靠提供发出的请求，因此通常要从会话记录文件（rollout）恢复设置。
 
 ```
 thread/read  → thread.path（rollout jsonl）+ cwd / runtimeWorkspaceRoots
@@ -175,10 +162,9 @@ fs/readFile  → { dataBase64 } → 解碼 → 取最後一筆 thread_settings_a
 `input` 一律空陣列。rollout 沒有的欄位（`responsesapiClientMetadata` /
 `multiAgentMode` / `summary`）寧缺勿編。
 
-救到的模板一樣落地 localStorage，之後同一個 thread 就不用再讀 rollout。
-
-> 兩條來源都拿不到時，工具會記錄後停手，不會瞎送。
-> `thread/read` 回 `canAcceptDirectInput:false` 的子代理線程會被跳過（設計上不接受直接輸入）。
+恢复的模板保存在 `localStorage`（最多 50 条，保留 30 天）。重新加载页面后，只有回合 ID 匹配
+才能复用。新回合启动时清除旧模板，避免沿用旧模型、计划模式或服务层级。
+默认最多尝试恢复 3 次，仍拿不到设置时会记录原因并停止。
 
 ### 26.1106：大消息分片导致模板恢复超时
 
@@ -198,7 +184,7 @@ Codex 自己发送；乱序、不完整、超限及过期的数据会丢弃。�
 `node test-runtime.cjs` 会隔离回放这条真实令牌限流错误，覆盖完整自动重试路径，
 并检查旧版完整消息、分片通知、子代理及配额错误。构建 EXE 前也运行此测试。
 这项修复首次随 v1.4.0 发布；当前请用 `__codexRetryHook.version` 确认脚本为
-`2026-12-22.codex-26.1215-v1`。
+`2026-12-23.codex-26.1218-v1`。
 已经运行的旧 EXE 包含旧脚本，需要使用重新构建的 EXE；更新仓库源码不会改变旧 EXE。
 
 ### 分類靠 i18n key，不靠按鈕文字
@@ -303,8 +289,14 @@ GUI 只把已注册 AppX 包的安装路径作为版本基准，包信息查询�
 
 现在解码器会校验并展开字符串引用。`node test-runtime.cjs` 会在模拟的 `thread/read`
 响应中实际发送 `string-ref`，并验证 429 错误仍可自动发起一次保留原模型与协作模式的重试。
-本机这次失败的 RPC 分片没有留存，因此这项协议差异是目前最有力的根因解释，尚不能证明那条
-具体响应一定包含 `string-ref`。
+当时的原始分片没有留存，无法确认那次失败是否由字符串引用引起。详见[26.1215 修复报告](docs/compatibility-26.1215.9514.0.md)。
+
+### 26.1218：后台请求通道与回合确认
+
+在这个版本中，通用 Electron 消息接口会拒绝 `mcp-request`。脚本优先调用桌面应用服务
+`appServices.appServer.request`，找不到服务时保留旧版通道。请求一旦发出，就不会换通道再次发送。
+收到与请求 ID 匹配且包含新回合 ID 的响应后，后台重试才计入统计。拒绝、超时和投递结果未知会写入日志。
+启动确认只代表应用已接受重试，后续模型请求仍可能遇到限流。
 
 ### Codex 自己對「裸 429」是零重試（26.1103 實測）
 
@@ -396,6 +388,7 @@ run.bat                  Windows 雙擊啟動（不依賴 .pyw 檔案關聯）
 test-hook.cjs            決策核心的測試
 test-build.cjs           RPC 組裝與模板落地的測試
 test-runtime.cjs         分片消息与自动重试完整流程的回归测试
+test-transport.cjs       桌面应用服务、请求确认与投递异常的回归测试
 test-protocol.cjs        对照真实新版协议检查错误分类覆盖
 tests/                  注入版本升级、GUI 与 CLI 持续注入测试、真实协议样本
 tools/                   執行期診斷
@@ -412,6 +405,7 @@ alternatives/            patch-codex-retry.py：识别倒计时表与 getter，�
 node test-hook.cjs
 node test-build.cjs
 node test-runtime.cjs
+node --experimental-vm-modules test-transport.cjs
 node test-protocol.cjs
 python -m unittest discover -s tests -p 'test_*.py' -v
 python codex_retry_gui.pyw --selftest

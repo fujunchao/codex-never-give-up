@@ -60,7 +60,7 @@
   // responseTooManyFailedAttempts（Codex 自己退避重試到超過上限的終態，例如
   // 「exceeded retry limit, last status: 429 Too Many Requests」），舊版表沒有它，
   // 於是 429 只記一行「未分類，不動作」——工具就在最該出手的地方靜默失效。
-  // 当前覆盖 26.1212 内置 0.178.0-alpha.5 导出协议的 28 个显式变体，
+  // 当前覆盖 26.1218 内置 0.180.0-alpha.5 导出协议的 28 个显式变体，
   // 并保留旧版 invalidPrompt / interrupted，合计 30 个。
   // test-protocol.cjs 用真实协议样本核对，避免只比较两张自己维护的表。
   // wire 上是 camelCase（rollout 裡才是 snake_case）。新增變體時三處要一起改：
@@ -309,7 +309,7 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-12-22.codex-26.1215-v1";
+  const HOOK_VERSION = "2026-12-23.codex-26.1218-v1";
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
   // 26.1106 的宿主会把大消息拆成 token 分片，window message 不再总是完整信封。
@@ -415,7 +415,6 @@
             break;
           }
           case "string-ref": {
-            if (state.stringChunks !== null) throw new Error("字符串分片尚未结束");
             if (!Number.isSafeInteger(token.id) || token.id < 0 ||
                 !state.stringsById || !state.stringsById.has(token.id))
               throw new Error("字符串引用无效或尚未定义");
@@ -527,27 +526,33 @@
   function makeBrain(cfg, now) {
     now = now || (() => Date.now());
     const seen = new Map(); // key -> {n, last}
-    let lastAny = 0; // 任何一條路徑上次按下的時間
+    let lastAny = 0;
+    const pending = new Set(); // 同类请求等待确认期间不能占用同一计数位置
     return {
       decide(key) {
         const c = cfg[key];
         if (!c) return { click: false, why: "not whitelisted" };
         const t = now();
-        if (lastAny && t - lastAny < GLOBAL_GAP_MS) {
-          return { click: false, why: "global cooldown" };
-        }
         let s = seen.get(key);
         if (s && t - s.last > IDLE_RESET_MS) s = null; // 安靜夠久 -> 重新計數
         s = s || { n: 0, last: 0 };
         if (s.n >= c.max) return { click: false, why: `cap ${c.max} reached` };
-        if (s.last && t - s.last < c.gapMs)
+        if (lastAny && t - lastAny < GLOBAL_GAP_MS)
+          return { click: false, why: "global cooldown" };
+        if (pending.has(key) || (s.last && t - s.last < c.gapMs))
           return { click: false, why: "cooldown" };
         return {
           click: true,
           n: s.n + 1,
-          commit: () => {
-            seen.set(key, { n: s.n + 1, last: t });
+          reserve() {
+            pending.add(key);
             lastAny = t;
+          },
+          release: () => pending.delete(key),
+          commit: () => {
+            pending.delete(key);
+            seen.set(key, { n: s.n + 1, last: t });
+            lastAny = Math.max(lastAny, t);
           },
         };
       },
@@ -647,6 +652,18 @@
     return decodedEvents.get(event);
   }
 
+  // 只关联能从按钮确认归属的会话，其他会话由各自的回合通知更新。
+  function buttonOwner(button) {
+    for (let node = fiberOf(button), i = 0; node && i < 20; node = node.return, i++) {
+      const props = node.memoizedProps;
+      const tid = props?.target?.threadKey?.threadId;
+      if (!tid) continue;
+      const state = threads.get(tid);
+      if (!props.turnId || props.turnId === state?.turnId) return state;
+      break;
+    }
+  }
+
   let sweeps = 0,
     lastSweepAt = 0;
   function sweep() {
@@ -660,6 +677,8 @@
       if (b.offsetParent === null) continue; // 看不見的不算
       const key = i18nId(b);
       if (!key) continue;
+      const owner = buttonOwner(b);
+      if (owner?.buttonClicked || owner?.handled || owner?.willRetry) continue;
       const d = brain.decide(key);
       if (!d.click) {
         if (
@@ -674,14 +693,13 @@
       }
       lastWhy.delete(key);
       d.commit();
-      threads.forEach((v) => {
-        v.handled = true;
-      }); // DOM 點擊已接手當前對話
       note(
         `click #${d.n} ${key} ("${(b.innerText || "").trim().slice(0, 24)}")`,
       );
       try {
         b.click();
+        // 点击不保证启动成功，等待 turn/started 或后台检查实际会话状态。
+        if (owner) owner.buttonClicked = true;
       } catch (e) {
         note(`click failed: ${e}`);
       }
@@ -703,6 +721,7 @@
   function onIpc(e) {
     const d = ipcData(e);
     if (!d || typeof d !== "object" || d.type !== "mcp-notification") return;
+    if (d.hostId && d.hostId !== "local") return;
     const p = d.params || {};
 
     if (d.method === "error" && p.threadId) {
@@ -726,48 +745,41 @@
       } else {
         const cfgKey = decision.cfgKey; // 'ipc:' + kind，或 'ipc:__unknown'
         note(`ipc ${kind || "?"}: ${decision.why} → 重試路徑 ${cfgKey} (${short})`);
-        sweep(); // 先試 DOM（當前對話走 app 自己的路徑）
-        // 2.5 秒後還卡著，就是背景 thread（DOM 沒有它的按鈕）-> 直接送 RPC
-        // 修正：多條對話同時失敗時，全域冷卻會讓後到的 setTimeout 直接放棄，
-        // 而且永不再排 —— 那幾條就永久餓死（handled 永遠 false，也沒有新錯誤來喚醒）。
-        // 改成：冷卻中就重新排程，直到決策核心放行或 thread 已被處理。
-        // 用錯誤時間戳當序號防重複：同 thread 有新錯誤時，舊代定時器自動失效。
         const tid = p.threadId;
-        const myErrAt = threads.get(tid) ? threads.get(tid).at : 0;
+        const state = threads.get(tid);
+        const current = () => !stopped && backgroundSend && threads.get(tid) === state && !state.handled;
+        sweep();
         let tries = 0;
-        const scheduleBg = () => {
-          setTimeout(() => {
-            if (stopped) return; // 热换后旧脚本不能继续发送已排队的重试。
-            const st = threads.get(tid);
-            if (!st || st.handled || st.at !== myErrAt) return; // 已處理或已有新錯誤接手
-            const d2 = brain.decide(cfgKey);
-            if (!d2.click) {
-              scheduleBg(); // 冷卻中：重新排，不是放棄
-              return;
-            }
-            tries += 1;
-            sendBackgroundRetry(tid, (sent) => {
-              if (sent) {
-                d2.commit();
-                const cur = threads.get(tid);
-                if (cur) cur.handled = true;
-                return;
-              }
-              // 送不出去（救不到模板 / bridge 壞掉）：給有限次機會，不要無限空轉
-              if (tries < RECOVER.attempts) scheduleBg();
-              else
-                note(`bg 重試放棄，試了 ${tries} 次仍失敗 (${tid.slice(0, 8)})`);
-            });
-          }, 2500);
-        };
-        scheduleBg();
+        const schedule = () => setTimeout(async () => {
+          if (!current()) return;
+          // 次数用完是终止条件，不能持续排队等空闲计数重置。
+          const check = brain.decide(cfgKey);
+          if (!check.click) {
+            if (check.why.endsWith("cooldown")) schedule();
+            else note("停止后台重试 " + short + "：" + check.why);
+            return;
+          }
+          const outcome = await sendBackgroundRetry(tid, current, cfgKey);
+          if (!current()) return;
+          if (outcome === "confirmed") state.handled = true;
+          else if (outcome === "cooldown") schedule();
+          else if (outcome === "read-failed") {
+            if (++tries < RECOVER.attempts) schedule();
+            else note("模板恢复失败，已停止重试 " + short);
+          }
+        }, 2500);
+        schedule();
       }
     } else if (d.method === "turn/started" || d.method === "turn/completed") {
-      // 新的 turn 開始/結束就清掉舊的錯誤狀態
-      const t = p.threadId && threads.get(p.threadId);
-      const failed =
-        d.method === "turn/completed" && p.turn && p.turn.status === "failed";
-      if (t && !failed) threads.delete(p.threadId);
+      const tid = p.threadId;
+      const state = threads.get(tid);
+      if (d.method === "turn/started") {
+        threads.delete(tid);
+        // 新版的出站设置事件不再可靠，上一回合的缓存不能用于新回合。
+        if (templates.delete(tid)) saveTemplates();
+      } else if (state && p.turn?.status !== "failed" && (!p.turn?.id || p.turn.id === state.turnId)) {
+        threads.delete(tid);
+      }
     }
   }
   window.addEventListener("message", onIpc, true);
@@ -805,16 +817,18 @@
   }
 
   const templates = loadTemplates();
+  const freshTemplates = new WeakSet();
   function onOutbound(e) {
     const d = e.detail;
-    if (!d || d.type !== "mcp-request") return;
+    if (!d || d.type !== "mcp-request" || (d.hostId && d.hostId !== "local")) return;
     const rq = d.request;
     if (!rq || rq.method !== "turn/start") return;
     const p = rq.params || {};
     if (!p.threadId) return;
     const tpl = { hostId: d.hostId, at: Date.now() };
     for (const k of TEMPLATE_FIELDS) if (k in p) tpl[k] = p[k];
-    templates.set(p.threadId, tpl); // 只留設定欄位，input 不進快取
+    freshTemplates.add(tpl);
+    templates.set(p.threadId, tpl);
     saveTemplates(); // 立刻落地，熱換/重開都不會丟
   }
   window.addEventListener("codex-message-from-view", onOutbound, true);
@@ -822,224 +836,205 @@
 
   let minimalFallback = false; // 預設關閉：這條路會省略 collaborationMode
 
-  function rpc(method, params, timeoutMs) {
-    return new Promise((resolve) => {
-      const bridge = window.electronBridge;
-      if (stopped || !bridge || typeof bridge.sendMessageFromView !== "function") {
-        resolve(null);
-        return;
+  // 26.1218 的通用 Electron 消息入口拒绝 mcp-request。复用页面已经加载的
+  // 本地模块和应用服务，不依赖构建时的模块编号，不创建额外的端口或监听宿主分片确认。
+  let desktopSend;
+  async function getSender() {
+    if (desktopSend) return desktopSend;
+    if (window.location?.protocol === "app:" && window.location.host === "-") {
+      const scripts = document.querySelectorAll('script[type="module"][src]');
+      const entry = Array.from(scripts).reverse().find(s =>
+        /^app:\/\/-\/assets\/[0-9]+\.[a-f0-9]+\.js$/.test(s.src));
+      if (entry) {
+        try {
+          const bundle = await import(entry.src);
+          const cache = bundle.__webpack_require__?.c || {};
+          for (const mod of Object.values(cache)) {
+            const api = mod?.exports;
+            if (!api || !Object.hasOwn(api, "setAppServices") || !Object.hasOwn(api, "appServices")) continue;
+            const service = api.appServices?.appServer;
+            if (typeof service?.request !== "function") continue;
+            desktopSend = ({ type, ...payload }) => service.request(payload);
+            note("后台通道：桌面应用服务");
+            return desktopSend;
+          }
+        } catch {
+          note("本地入口模块不可用，检查旧版通道");
+        }
       }
-      const id = crypto.randomUUID();
-      let done = false;
-      const h = (e) => {
-        const d = ipcData(e);
-        if (!d || typeof d !== "object") return;
-        const msg = d.message;
-        if (!msg || msg.id !== id) return;
-        done = true;
-        window.removeEventListener("message", h, true);
-        resolve(msg.result !== undefined ? msg.result : msg);
-      };
-      window.addEventListener("message", h, true);
-      bridge
-        .sendMessageFromView({
-          type: "mcp-request",
-          hostId: "local",
-          priority: "background",
-          request: { id, method, params },
-        })
-        .catch(() => {});
-      setTimeout(() => {
-        if (done) return;
-        window.removeEventListener("message", h, true);
-        resolve(null);
-      }, timeoutMs || 8000);
-    });
-  }
-
-  // 從 thread/read + rollout 重建模板；救不到回 null（不寫快取、不送）
-  // 只有救到 collaborationMode 才算成功 —— 沒有它就可能把 Plan mode 偷偷切回 default。
-  function recoverTemplate(threadId) {
-    if (stopped || !RECOVER.enabled) return Promise.resolve(null);
-    const short = threadId.slice(0, 8);
-    return rpc("thread/read", { threadId }, 8000)
-      .then((res) => {
-        if (stopped) return null;
-        const info = res && (res.thread || res);
-        if (!info) {
-          note("救模板 thread/read 沒回應 " + short);
-          return null;
-        }
-        // 子代理線程設計上不接受直接輸入，別硬送
-        if (info.canAcceptDirectInput === false) {
-          note("救模板 " + short + " 是子代理（canAcceptDirectInput:false），不送");
-          return null;
-        }
-        const env =
-          (info.environments && info.environments[0]) || {};
-        const base = {
-          hostId: "local",
-          cwd: info.cwd || env.cwd,
-          runtimeWorkspaceRoots: env.runtimeWorkspaceRoots,
-        };
-        if (!info.path) {
-          note("救模板 " + short + " 沒有 rollout 路徑，救不到 collaborationMode");
-          return null;
-        }
-        return rpc("fs/readFile", { path: info.path }, 15000).then((file) => {
-          if (stopped) return null;
-          const b64 = file && file.dataBase64;
-          if (!b64) {
-            note("救模板 fs/readFile 沒回應 " + short);
-            return null;
-          }
-          if (b64.length > RECOVER.maxBytes) {
-            note("救模板 rollout 太大（base64 " + b64.length + "），放棄 " + short);
-            return null;
-          }
-          let text;
-          try {
-            text = decodeBase64Text(b64);
-          } catch (err) {
-            note("救模板解碼失敗 " + short + ": " + err);
-            return null;
-          }
-          const settings = settingsFromRollout(text);
-          if (!settings) {
-            note("救模板 rollout 沒有 thread_settings_applied " + short);
-            return null;
-          }
-          const tpl = templateFromSettings(settings, base);
-          if (!tpl || !tpl.collaborationMode) {
-            note("救模板缺 collaborationMode " + short);
-            return null;
-          }
-          return tpl;
-        });
-      })
-      .catch((err) => {
-        note("救模板失敗 " + short + ": " + err);
-        return null;
-      });
-  }
-
-  function sendWithTemplate(threadId, tpl, finish) {
-    if (stopped || !backgroundSend) {
-      finish(false);
-      return;
     }
-    const short = threadId.slice(0, 8);
     const bridge = window.electronBridge;
-    if (!bridge || typeof bridge.sendMessageFromView !== "function") {
-      note("bg 無法送出：electronBridge 不可用");
-      finish(false);
-      return;
-    }
-    let msg;
-    try {
-      msg = buildRetryRequest(
-        threadId,
-        tpl,
-        () => crypto.randomUUID(),
-        () => Date.now(),
-      );
-    } catch (err) {
-      note("bg 組裝失敗 " + short + ": " + err.message);
-      finish(false);
-      return;
-    }
-    try {
-      bridge.sendMessageFromView(msg);
-      note("bg turn/start 已送出 " + short + " (" + RETRY_TRIGGER + ")");
-      finish(true);
-    } catch (err) {
-      note("bg 送出失敗 " + short + ": " + err);
-      finish(false);
-    }
+    if (typeof bridge?.sendMessageFromView !== "function") throw Error("无可用的应用通道");
+    return msg => bridge.sendMessageFromView(msg);
   }
 
-  // 退路（預設關閉）：只放 thread/read 讀到的欄位，缺 collaborationMode
-  function sendMinimalRetry(threadId, finish) {
-    const short = threadId.slice(0, 8);
-    rpc("thread/read", { threadId }).then((res) => {
-      if (stopped || !backgroundSend) {
-        finish(false);
-        return;
+  // 应用服务可能直接返回一条消息，也可能稍后通过窗口事件回复。
+  // 发送函数完成只表示调用结束，不能据此把回合算作成功。
+  const pendingCalls = new Set();
+  function exchange(envelope, timeoutMs, beforeSend = () => true) {
+    const { id, method } = envelope.request;
+    return new Promise(resolve => {
+      let done = false;
+      function finish(result) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        window.removeEventListener("message", listen, true);
+        pendingCalls.delete(cancel);
+        resolve(result);
       }
-      const info = res && (res.thread || res);
-      if (!info || !info.cwd) {
-        note("bg thread/read 沒有可用資訊 " + short);
-        finish(false);
-        return;
+      function fail(reason) {
+        if (done) return;
+        note(method + "：" + reason);
+        finish(null);
       }
-      let msg;
-      try {
-        msg = buildMinimalRetryRequest(
-          threadId,
-          info,
-          () => crypto.randomUUID(),
-          () => Date.now(),
-        );
-      } catch (err) {
-        note("bg 最小組裝失敗 " + short + ": " + err.message);
-        finish(false);
-        return;
+      function receive(data) {
+        if (done || !data || (data.hostId && data.hostId !== envelope.hostId)) return;
+        if (data.type === "mcp-request-delivery" && data.update?.delivery?.requestId === id) {
+          fail(data.update.type === "failed" ? "投递失败" : "投递结果未知，停止本次提交");
+        } else if (data.type === "mcp-response" && data.message?.id === id) {
+          const { result, error } = data.message;
+          if (error) fail("服务端拒绝请求，错误码 " + (error.code ?? "未知"));
+          else if (result === undefined) fail("响应缺少结果");
+          else finish(result);
+        }
       }
-      try {
-        window.electronBridge.sendMessageFromView(msg);
-        note("bg turn/start 已送出（最小參數，省略 collaborationMode）" + short);
-        finish(true);
-      } catch (err) {
-        note("bg 最小送出失敗 " + short + ": " + err);
-        finish(false);
-      }
+      const listen = event => receive(ipcData(event));
+      const cancel = () => finish(null);
+      const timer = setTimeout(() => fail("等待响应超时，结果未知"), timeoutMs);
+      pendingCalls.add(cancel);
+      window.addEventListener("message", listen, true);
+      getSender().then(async send => {
+        if (done || stopped || !beforeSend()) return cancel();
+        const reply = await send(envelope);
+        try {
+          if (reply != null) receive(reply);
+        } finally {
+          reply?.[Symbol.dispose]?.();
+        }
+      }).catch(error => {
+        // 只记录已知的通道错误，避免把 RPC 参数或会话内容写进日志。
+        const unsupported = String(error?.message).includes("not implemented in Electron");
+        fail(unsupported ? "旧版通道不支持请求 (not implemented in Electron)" : "请求发送失败");
+      });
     });
   }
 
-  // 送背景重試：先吃快取模板；沒有就從 rollout 救一次；再不行才看 minimalFallback。
-  // done(sent) 保證只被呼叫一次 —— 呼叫端靠它決定要不要 commit 決策核心。
-  function sendBackgroundRetry(threadId, done) {
-    let finished = false;
-    const finish = (ok) => {
-      if (finished) return;
-      finished = true;
-      if (typeof done === "function") done(ok);
-    };
-    const short = threadId.slice(0, 8);
-    if (stopped || !backgroundSend) {
-      note("bg 已停用，跳過 " + short);
-      finish(false);
-      return;
+  function rpc(method, params, timeoutMs = 8000) {
+    if (stopped) return Promise.resolve(null);
+    return exchange({
+      type: "mcp-request", hostId: "local", priority: "background",
+      request: { id: crypto.randomUUID(), method, params },
+    }, timeoutMs);
+  }
+
+  async function readThread(threadId) {
+    const result = await rpc("thread/read", { threadId, includeTurns: false });
+    const info = result?.thread;
+    if (!info || info.id !== threadId) return null;
+    return info;
+  }
+
+  function acceptsRetry(info) {
+    if (info.canAcceptDirectInput === false || info.status?.type === "active") {
+      note("跳过禁止直接输入或正在运行的会话 " + info.id.slice(0, 8));
+      return false;
     }
-    const cached = templates.get(threadId);
-    if (cached) {
-      sendWithTemplate(threadId, cached, finish);
-      return;
+    return true;
+  }
+
+  async function readTemplate(info) {
+    if (!info.path || !RECOVER.enabled) return null;
+    const file = await rpc("fs/readFile", { path: info.path }, 15000);
+    const b64 = file?.dataBase64;
+    if (stopped || !b64) return null;
+    if (b64.length > RECOVER.maxBytes) {
+      note("会话文件超过读取上限 " + info.id.slice(0, 8));
+      return null;
     }
-    recoverTemplate(threadId).then((tpl) => {
-      if (tpl) {
-        tpl.at = Date.now();
-        templates.set(threadId, tpl);
-        saveTemplates(); // 救到的模板也落地，下次不用再讀 rollout
-        note(
-          "bg 模板已從 rollout 重建 " +
-            short +
-            "（" +
-            Object.keys(tpl)
-              .filter((k) => k !== "hostId" && k !== "at")
-              .join(",") +
-            "）",
-        );
-        sendWithTemplate(threadId, tpl, finish);
-        return;
-      }
-      if (!minimalFallback) {
-        note("bg 救援失敗，只記錄不送出 " + short);
-        finish(false);
-        return;
-      }
-      sendMinimalRetry(threadId, finish);
+    const env = info.environments?.[0];
+    const settings = settingsFromRollout(decodeBase64Text(b64));
+    const template = templateFromSettings(settings, {
+      hostId: "local", cwd: info.cwd || env?.cwd, runtimeWorkspaceRoots: env?.runtimeWorkspaceRoots,
     });
+    return template?.collaborationMode ? template : null;
+  }
+
+  async function recoverTemplate(threadId) {
+    if (stopped || !RECOVER.enabled) return null;
+    const info = await readThread(threadId);
+    if (stopped || !info || !acceptsRetry(info)) return null;
+    try {
+      return await readTemplate(info);
+    } catch {
+      note("会话设置解码失败 " + threadId.slice(0, 8));
+      return null;
+    }
+  }
+
+  const sending = new Set();
+  async function sendBackgroundRetry(threadId, current, cfgKey) {
+    if (!current()) return "cancelled";
+    if (sending.has(threadId)) return "cooldown";
+    sending.add(threadId);
+    const short = threadId.slice(0, 8);
+    let decision;
+    try {
+      const turnId = threads.get(threadId)?.turnId;
+      let tpl = templates.get(threadId);
+      // 仅信任本页刚捕获的设置，或明确归属于当前失败回合的持久化模板。
+      if (tpl?.hostId && tpl.hostId !== "local") tpl = null;
+      if (tpl && !freshTemplates.has(tpl) && (!turnId || tpl.turnId !== turnId)) tpl = null;
+      if (!tpl && !RECOVER.enabled && !minimalFallback) return "cancelled";
+      // 缓存只能复用设置，不能用它判断当前回合是否仍可重试。
+      const info = await readThread(threadId);
+      if (!current()) return "cancelled";
+      if (!info) return "read-failed";
+      if (!acceptsRetry(info)) return "cancelled";
+      let minimal;
+      if (!tpl) {
+        tpl = await readTemplate(info);
+        if (!current()) return "cancelled";
+        if (tpl) {
+          tpl.at = Date.now();
+          tpl.turnId = turnId;
+          templates.set(threadId, tpl);
+          saveTemplates();
+        } else if (minimalFallback && info.cwd) {
+          minimal = info;
+        } else {
+          note("缺少可用的会话设置 " + short);
+          return "read-failed";
+        }
+      }
+      const build = tpl ? buildRetryRequest : buildMinimalRetryRequest;
+      const msg = build(threadId, tpl || minimal, () => crypto.randomUUID(), () => Date.now());
+      let outcome = "failed";
+      const result = await exchange(msg, msg.timeoutMs, () => {
+        // 最后一次异步等待结束后再检查，保证检查、占位与实际发送在同一轮执行。
+        if (!current()) return false;
+        if (cfgKey) {
+          const check = brain.decide(cfgKey);
+          if (!check.click) {
+            if (check.why.endsWith("cooldown")) outcome = "cooldown";
+            return false;
+          }
+          decision = check;
+          decision.reserve();
+        }
+        return true;
+      });
+      if (!result?.turn?.id || stopped) return outcome;
+      decision?.commit();
+      note("bg turn/start 已确认 " + short + (minimal ? "（最小参数）" : ""));
+      return "confirmed";
+    } catch {
+      note("后台重试准备失败 " + short);
+      return "failed";
+    } finally {
+      decision?.release();
+      sending.delete(threadId);
+    }
   }
 
   const timer = setInterval(sweep, 700);
@@ -1083,14 +1078,12 @@
     },
     recoverTemplate, // 手動救單一 thread（診斷用，例如 recoverTemplate('01a1...')）
     // 手動立刻重試某個 thread（救急/驗證用）：走跟自動路徑完全一樣的邏輯
-    retryNow(threadId) {
-      return new Promise((resolve) => {
-        sendBackgroundRetry(threadId, (sent) => {
-          const cur = threads.get(threadId);
-          if (sent && cur) cur.handled = true;
-          resolve(sent);
-        });
-      });
+    async retryNow(threadId) {
+      const state = threads.get(threadId);
+      const current = () => !stopped && backgroundSend && threads.get(threadId) === state;
+      const outcome = await sendBackgroundRetry(threadId, current);
+      if (outcome === "confirmed" && state && current()) state.handled = true;
+      return outcome === "confirmed";
     },
     rpc, // 唯讀查詢用，例如 rpc('thread/read',{threadId})
     // 目前偵測到有錯誤在身上的 thread（含背景的）
@@ -1101,6 +1094,7 @@
       backgroundSend = false;
       RECOVER.enabled = false;
       hostDecoder.clear();
+      for (const cancel of pendingCalls) cancel();
       clearInterval(timer);
       mo.disconnect();
       window.removeEventListener("message", onIpc, true);
