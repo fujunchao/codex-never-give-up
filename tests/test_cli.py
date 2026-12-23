@@ -45,6 +45,10 @@ class CliWatchTests(unittest.IsolatedAsyncioTestCase):
                 await cli.run()
         self.assertEqual([call.args[1]['id'] for call in installer.await_args_list], ['original', 'broken', 'new'])
         self.assertEqual(installer.await_args_list[-1].kwargs, {'force': False})
+        module = (ROOT / 'codex-usage-bar.js').read_text(encoding='utf-8')
+        for call in installer.await_args_list:
+            self.assertIn(module, call.args[2])
+            self.assertNotIn('/* USAGE_BAR_MODULE */', call.args[2])
 
     async def test_initial_injection_failure_returns_a_failure(self):
         with patch.object(cli, 'app_exe', return_value=pathlib.Path('ChatGPT.exe')), \

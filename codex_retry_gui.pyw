@@ -6,10 +6,10 @@
 """
 import asyncio, json, os, queue, subprocess, sys, threading, time
 import urllib.request
-from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook
+from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook, load_hook_source
 from auto_compact_settings import (CompactSettings, DEFAULT_THRESHOLD,
                                    load_settings, parse_threshold, save_settings,
-                                   settings_path)
+                                   load_usage_bar_enabled, save_usage_bar_enabled, settings_path)
 
 PORT = 9333
 POLL_MS = 400
@@ -32,8 +32,7 @@ def hook_src():
     p = os.path.join(res_dir(), 'codex-retry-hook.js')
     if not os.path.exists(p):
         raise FileNotFoundError('找不到 codex-retry-hook.js')
-    with open(p, encoding='utf-8') as f:
-        return f.read()
+    return load_hook_source(p)
 
 
 def ps(cmd):
@@ -118,7 +117,18 @@ def page_targets():
 
 
 STATS_EXPR = ("(()=>{const h=window.__codexRetryHook;"
-              "return h?JSON.stringify({version:h.version||null,stats:h.stats(),log:h.log().slice(-6)}):null;})()")
+              "if(!h)return null;let usageBarEnabled=null;"
+              "try{usageBarEnabled=h.usageBarStatus?.()?.enabled??null;}catch{}"
+              "return JSON.stringify({version:h.version||null,stats:h.stats(),"
+              "log:h.log().slice(-6),usageBarEnabled});})()")
+
+
+def usage_expr(enabled, version):
+    """变更前确认版本与接口，变更后重新读取开关以确认实际状态。"""
+    return ("(()=>{const h=window.__codexRetryHook;"
+            f"if(!h||h.version!=={json.dumps(version)}||typeof h.setUsageBar!=='function'||"
+            "typeof h.usageBarStatus!=='function')return null;"
+            f"h.setUsageBar({json.dumps(enabled)});return h.usageBarStatus().enabled;}})()")
 
 
 def compact_expr(settings):
@@ -164,12 +174,17 @@ class Worker(threading.Thread):
         # 改成數 log 裡不重複的 click 行。
         self.seen_clicks = set()
         self.expected_version = hook_version(hook_src())
+        self.compact_settings_path = settings_path()
         try:
-            self.compact_settings = load_settings(settings_path())
+            self.compact_settings = load_settings(self.compact_settings_path)
         except (OSError, ValueError) as e:
             self.compact_settings = CompactSettings()
             self.say('log', line=f'自动压缩设置读取失败，已使用默认值：{e}')
-        self.compact_settings_path = settings_path()
+        try:
+            self.usage_bar_enabled = load_usage_bar_enabled(self.compact_settings_path)
+        except (OSError, ValueError) as e:
+            self.usage_bar_enabled = False
+            self.say('log', line=f'API 用量统计条设置读取失败，已关闭：{e}')
 
     def say(self, kind, **kw):
         self.out.put(dict(kind=kind, **kw))
@@ -239,11 +254,8 @@ class Worker(threading.Thread):
             self.set_path(P_MISSING)
             self.say('log', line='找不到 OpenAI.Codex 套件，無法注入')
         async with aiohttp.ClientSession() as s:
+            c = None
             while True:
-                try:
-                    c = self.cmd.get_nowait()
-                except queue.Empty:
-                    c = None
                 if c == 'quit':
                     return
                 if c == 'inject':
@@ -255,6 +267,8 @@ class Worker(threading.Thread):
                     except Exception as e:
                         self.say('state', state='error', msg=f'啟動/注入失敗: {e}')
                         self.say('log', line=f'{type(e).__name__}: {e}')
+                elif isinstance(c, tuple) and c and c[0] == 'usage-settings':
+                    self.change_usage_bar(c[1])
                 elif isinstance(c, tuple) and c and c[0] == 'compact-settings':
                     try:
                         settings = CompactSettings(bool(c[1]), int(c[2]))
@@ -275,7 +289,21 @@ class Worker(threading.Thread):
                     if self.exe:
                         self.set_path(P_FOUND, self.exe)
                         self.say('log', line=f'Codex: {self.exe}')
-                await asyncio.sleep(2)
+                # 有界面操作时立即处理，空闲时仍每两秒轮询一次。
+                try:
+                    c = await asyncio.to_thread(self.cmd.get, timeout=2)
+                except queue.Empty:
+                    c = None
+
+    def change_usage_bar(self, enabled):
+        try:
+            save_usage_bar_enabled(self.compact_settings_path, enabled)
+        except (OSError, ValueError, TypeError) as e:
+            self.say('log', line=f'API 用量统计条设置保存失败：{e}')
+            self.say('usage-settings', enabled=self.usage_bar_enabled, saved=False)
+            return
+        self.usage_bar_enabled = enabled
+        self.say('usage-settings', enabled=enabled, saved=True)
 
     async def do_poll(self, s):
         await self.refresh_install_path()
@@ -306,6 +334,7 @@ class Worker(threading.Thread):
                 except Exception as e:
                     self.say('log', line=f'新窗口注入失败：{e}')
         lines, live, outdated = [], 0, 0
+        usage_synced = True
         old_version = None
         for t in tg:
             try:
@@ -337,6 +366,13 @@ class Worker(threading.Thread):
                     outdated += 1
                     old_version = d.get('version')
                     continue
+            # 统一处理新窗口、已注入窗口、页面重载和版本升级，状态相同时不重复写入。
+            if d.get('usageBarEnabled') is not self.usage_bar_enabled:
+                if await self.inspect_debug_owner(force=True) != 'current':
+                    self.say('state', state='outdated', msg=self.debug_owner_message())
+                    return
+                if not await self.apply_usage_target(s, t):
+                    usage_synced = False
             live += 1
             for line in (d.get('log') or []):
                 if ' click #' in line and line not in self.seen_clicks:
@@ -355,7 +391,8 @@ class Worker(threading.Thread):
             return
         self.set_path(P_INJECTED, self.exe)
         self.say('state', state='on', msg=f'運作中（{live} 個視窗）',
-                 clicks=len(self.seen_clicks), log=lines, version=self.expected_version)
+                 clicks=len(self.seen_clicks), log=lines, version=self.expected_version,
+                 usage_synced=usage_synced)
 
     async def do_inject(self, s):
         await self.refresh_install_path(force=True)
@@ -421,6 +458,14 @@ class Worker(threading.Thread):
         if not ok:
             self.say('state', state='error', msg='注入失敗')
 
+    async def apply_usage_target(self, session, target):
+        try:
+            value = await cdp_eval(session, target, usage_expr(self.usage_bar_enabled, self.expected_version))
+            return value is self.usage_bar_enabled
+        except Exception as e:
+            self.say('log', line=f'API 用量统计条设置同步失败：{e}')
+            return False
+
     async def apply_compact_target(self, session, target):
         try:
             await cdp_eval(session, target, compact_expr(self.compact_settings))
@@ -431,6 +476,9 @@ class Worker(threading.Thread):
     async def apply_compact_settings(self, session):
         for target in page_targets():
             if target.get('id') in self.injected:
+                if await self.inspect_debug_owner(force=True) != 'current':
+                    self.say('state', state='outdated', msg=self.debug_owner_message())
+                    return
                 await self.apply_compact_target(session, target)
 
 
@@ -444,7 +492,8 @@ def build(root, worker):
     import tkinter as tk
     root.title('Codex 自動重試')
     root.configure(bg='#16181d')
-    root.geometry('420x470')
+    # 高度跟随系统字体和缩放比例，防止新增设置挤掉日志或注入按钮。
+    root.minsize(420, 0)
     root.resizable(False, False)
 
     tk.Label(root, text='Codex 自動重試', bg='#16181d', fg='#e8eaed',
@@ -459,7 +508,7 @@ def build(root, worker):
     dot = tk.Canvas(row, width=14, height=14, bg='#16181d', highlightthickness=0)
     circle = dot.create_oval(2, 2, 12, 12, fill=COLORS['off'], outline='')
     dot.pack(side='left', padx=(0, 7))
-    status = tk.Label(row, text='未注入', bg='#16181d', fg='#e8eaed',
+    status = tk.Label(row, text='未注入', bg='#16181d', fg='#e8eaed', wraplength=370,
                       font=(FONT, 11, 'bold'))
     status.pack(side='left')
 
@@ -513,6 +562,26 @@ def build(root, worker):
 
     compact_save.configure(command=save_compact_from_ui)
 
+    usage = tk.LabelFrame(root, text='API 用量统计条', bg='#16181d', fg='#e8eaed',
+                          font=(FONT, 10, 'bold'), bd=1, relief='groove')
+    usage.pack(fill='x', padx=14, pady=(2, 0))
+    usage_var = tk.BooleanVar(value=worker.usage_bar_enabled)
+    usage_toggle = tk.Checkbutton(usage, text='在回答下方显示用量和预估费用', variable=usage_var,
+                                  bg='#16181d', fg='#e8eaed', activebackground='#16181d',
+                                  activeforeground='#e8eaed', selectcolor='#232730',
+                                  disabledforeground='#8a9099', cursor='hand2', anchor='w')
+    usage_toggle.pack(side='left', padx=8, pady=5)
+    usage_status = tk.Label(usage, text='待注入' if worker.usage_bar_enabled else '已关闭',
+                            font=(FONT, 9), bg='#16181d', fg='#8a9099')
+    usage_status.pack(side='right', padx=10)
+
+    def save_usage_from_ui():
+        usage_toggle.configure(state='disabled')
+        usage_status.configure(text='保存中…', fg='#e8a33d')
+        worker.cmd.put(('usage-settings', usage_var.get()))
+
+    usage_toggle.configure(command=save_usage_from_ui)
+
     btn = tk.Button(root, text='一鍵注入', bg='#3b82f6', fg='white',
                     activebackground='#2f6fd0', activeforeground='white',
                     disabledforeground='#5a5f66',
@@ -521,7 +590,7 @@ def build(root, worker):
                     command=lambda: worker.cmd.put('inject'))
     btn.pack(pady=12, ipadx=28, ipady=8)
 
-    logbox = tk.Text(root, height=6, bg='#0f1114', fg='#7d848d', relief='flat',
+    logbox = tk.Text(root, width=1, height=6, bg='#0f1114', fg='#7d848d', relief='flat',
                      font=('Consolas', 8), wrap='word', state='disabled')
     logbox.pack(fill='both', expand=True, padx=14, pady=(0, 12))
 
@@ -531,7 +600,7 @@ def build(root, worker):
         logbox.see('end')
         logbox.configure(state='disabled')
 
-    ui = {'path_state': P_SEARCH, 'run_state': 'off'}
+    ui = {'path_state': P_SEARCH, 'run_state': 'off', 'usage_saved': True}
 
     def refresh_button():
         allowed = ui['path_state'] in P_OK and ui['run_state'] != 'busy'
@@ -550,6 +619,15 @@ def build(root, worker):
                     refresh_button()
                 elif m['kind'] == 'state':
                     ui['run_state'] = m['state']
+                    if ui['usage_saved'] and str(usage_toggle.cget('state')) == 'normal':
+                        if m['state'] == 'on' and not m.get('usage_synced', True):
+                            usage_status.configure(text='待同步', fg='#e8a33d')
+                        elif not usage_var.get():
+                            usage_status.configure(text='已关闭', fg='#8a9099')
+                        elif m['state'] == 'on':
+                            usage_status.configure(text='已开启', fg='#2ecc71')
+                        else:
+                            usage_status.configure(text='待注入', fg='#e8a33d')
                     col = COLORS.get(m['state'], COLORS['off'])
                     dot.itemconfig(circle, fill=col)
                     status.configure(text=m.get('msg', ''),
@@ -565,6 +643,14 @@ def build(root, worker):
                             put(line)
                 elif m['kind'] == 'log':
                     put(m['line'])
+                elif m['kind'] == 'usage-settings':
+                    usage_var.set(m['enabled'])
+                    usage_toggle.configure(state='normal')
+                    ui['usage_saved'] = m['saved']
+                    if m['saved']:
+                        usage_status.configure(text='已保存', fg='#2ecc71')
+                    else:
+                        usage_status.configure(text='保存失败', fg='#e74c3c')
                 elif m['kind'] == 'compact-settings':
                     enabled_var.set(bool(m.get('enabled')))
                     threshold_var.set(str(m.get('threshold', DEFAULT_THRESHOLD)))
@@ -582,6 +668,7 @@ def build(root, worker):
     root.after(POLL_MS, pump)
     ui.update({'status': status, 'btn': btn, 'clicks': clicks,
                'path': pathlbl, 'version': versionlbl, 'pump': pump, 'put': put,
+               'usage_enabled': usage_var, 'usage_toggle': usage_toggle, 'usage_status': usage_status,
                'compact_enabled': enabled_var, 'compact_threshold': threshold_var,
                'compact_status': compact_status, 'compact_save': compact_save})
     return ui
@@ -651,13 +738,26 @@ def selftest():
     assert str(ui['btn'].cget('state')) == 'normal'
     assert expected in ui['version'].cget('text')
 
+    # 单击立即入队，保存失败恢复原值；自检只模拟消息，不改用户设置。
+    previous = w.usage_bar_enabled
+    ui['usage_toggle'].invoke()
+    assert w.cmd.get_nowait() == ('usage-settings', not previous)
+    feed({'kind': 'usage-settings', 'enabled': previous, 'saved': False})
+    assert ui['usage_enabled'].get() is previous
+    assert ui['usage_status'].cget('text') == '保存失败'
+    ui['usage_toggle'].invoke()
+    assert w.cmd.get_nowait() == ('usage-settings', not previous)
+    feed({'kind': 'usage-settings', 'enabled': not previous, 'saved': True},
+         {'kind': 'state', 'state': 'on', 'usage_synced': True})
+    assert ui['usage_status'].cget('text') == ('已关闭' if previous else '已开启')
+
     # 副標題已移除
     kids = [c for c in root.winfo_children() if isinstance(c, tk.Label)]
     texts = [c.cget('text') for c in kids]
     assert not any('不用你等' in t for t in texts), f'副標題還在: {texts}'
 
     root.destroy()
-    print('ok  (路徑四態 / 未找到不准注入 / busy 鎖定 / 計數 / 副標題已移除)')
+    print('ok  (路径四态 / 未找到禁止注入 / 忙碌锁定 / 计数 / 统计条切换与保存失败恢复)')
 
 
 def main():

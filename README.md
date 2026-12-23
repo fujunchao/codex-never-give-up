@@ -10,15 +10,14 @@
 
 ## 当前版本兼容性
 
-`v1.9.0` 适配 Windows Codex MSIX `26.1218.5643.0`，内置命令行工具版本为
-`0.180.0-alpha.5`。本版修复了识别到 HTTP 429 后，旧请求通道被拒导致后台重试未启动的问题。
-后台重试收到新回合确认后才计数，结果未知时不会自动重复提交同一请求。
+`v1.10.0` 新增可独立开关的 [API 用量统计条](#api-用量统计条)。已在 Windows Codex MSIX
+`26.1218.6710.0` 验证回答定位、历史用量回填和开关清理。自动重试和按轮次自动压缩仍可单独使用。
 
-脚本版本为 `2026-12-23.codex-26.1218-v2`，覆盖当前协议的 28 种错误和 2 种旧版错误。
-新增按轮次自动压缩设置。详见[26.1218 兼容性报告](docs/compatibility-26.1218.5643.0.md)和[发布说明](docs/releases/v1.9.0.md)。
+脚本版本为 `2026-12-23.codex-26.1218-v3`，覆盖当前协议的 28 种错误和 2 种旧版错误。
+详见[本版发布说明](docs/releases/v1.10.0.md)和[26.1218.5643.0 后台重试兼容性报告](docs/compatibility-26.1218.5643.0.md)。
 
-Windows 用户可在 [v1.9.0 发布页](https://github.com/fujunchao/codex-never-give-up/releases/tag/v1.9.0)下载 EXE。
-替换旧 EXE 后点击“重新注入”；源码更新不会自动改变旧 EXE 内嵌的脚本。
+Windows 用户可[下载 v1.10.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.10.0/codex-never-give-up.exe)，并在[发布页](https://github.com/fujunchao/codex-never-give-up/releases/tag/v1.10.0)获取校验文件。
+替换旧 EXE 后点击“重新注入”。源码更新不会自动改变旧 EXE 内嵌的脚本。
 已有调试端口时，源码用户也可运行 `python tools/hotswap.py` 热换，无需重启 Codex。
 
 ![screenshot](docs/screenshot.png)
@@ -79,6 +78,19 @@ pythonw codex_retry_gui.pyw
 > 不能直接 `CreateProcess` `WindowsApps\...\ChatGPT.exe`（會 WinError 5 存取被拒，畫面卡在「啟動 Codex」）。
 > 必須走 `IApplicationActivationManager`，參數才會進 Chromium。
 
+### API 用量统计条
+
+在主窗口“按轮次自动压缩”下方，勾选 **API 用量统计条 → 在回答下方显示用量和预估费用**，然后注入当前版本。开关默认关闭，切换后自动保存并同步到已注入的窗口，无需再点“保存”。关闭时会移除统计条，不影响重试或压缩。
+
+本地回答完成后，统计条显示在复制等操作按钮右侧。悬停可查看请求次数、输入、缓存读写、输出和费用明细。窄窗口会自动换行。下图使用模拟数据展示浅色和深色效果。
+
+<img src="docs/usage-bar.png" width="800" alt="浅色与深色模式下的 API 用量统计条">
+
+- **统计范围**　每条回答单独汇总本轮请求，重复通知只计一次。总 Token 为输入加输出，缓存率为缓存读取量占输入的比例，均速为输出量除以整轮耗时，包含工具等待。
+- **计价**　按[官方价格表](https://developers.openai.com/api/docs/pricing/)逐次计算美元估价。支持 GPT-6.3 Astra、GPT-6.2 Astra、GPT-6.2 Sol 的标准、快速和批处理档位，两款 6.2 还支持极速档位。单次输入超过 272,000 Token 时使用长上下文单价。未提供档位时按标准价，缓存写入按 30 分钟估算。工具费、区域加价等未计入，实际费用以账单为准。
+- **历史与隐私**　仅在开关开启时监听本地用量通知，按需读取界面中相应会话的本地记录，不额外调用模型，不保存回答正文。最多缓存 500 轮快照。文件超过 16 MB、大小未知或无法读取时，仅使用实时数据。没有用量记录时不展示，数据不完整或费率未知时显示“金额缺失”。
+- **独立插件**　主程序可独立工作。若同时安装了 `api-usage-bar` 0.3.0，首次切换后，插件从下一条消息开始按 `settings.json` 中的 `api_usage_bar_enabled` 判断由主程序管理显示，停止提示模型重复展示。关闭主开关后插件仍可采集和手动查询。升级插件后如提示钩子发生变化，请在 Codex 设置的“钩子”中审核。
+
 ### 命令列
 
 ```
@@ -93,7 +105,7 @@ python codex-inject.py --force --watch
 ```
 pip install pyinstaller
 pyinstaller --onefile --noconsole --name "codex-never-give-up" --icon icon.ico ^
-            --add-data "codex-retry-hook.js;." codex_retry_gui.pyw
+            --add-data "codex-retry-hook.js;." --add-data "codex-usage-bar.js;." codex_retry_gui.pyw
 python tools/verify-package.py dist/codex-never-give-up.exe --sha256-file dist/SHA256SUMS.txt
 ```
 
@@ -188,7 +200,7 @@ Codex 自己发送；乱序、不完整、超限及过期的数据会丢弃。�
 `node test-runtime.cjs` 会隔离回放这条真实令牌限流错误，覆盖完整自动重试路径，
 并检查旧版完整消息、分片通知、子代理及配额错误。构建 EXE 前也运行此测试。
 这项修复首次随 v1.4.0 发布；当前请用 `__codexRetryHook.version` 确认脚本为
-`2026-12-23.codex-26.1218-v1`。
+`2026-12-23.codex-26.1218-v3`。
 已经运行的旧 EXE 包含旧脚本，需要使用重新构建的 EXE；更新仓库源码不会改变旧 EXE。
 
 ### 分類靠 i18n key，不靠按鈕文字
@@ -385,6 +397,7 @@ python tools/hotswap.py        # 改完 hook 熱換進正在跑的 Codex，不�
 
 ```
 codex-retry-hook.js      注入 renderer 的核心（偵測 + 判斷 + 執行）
+codex-usage-bar.js       按轮统计、费用估算、历史回填和回答操作栏渲染
 codex_retry_gui.pyw      GUI 注入器
 codex_hook.py            GUI、CLI、热换工具共用的版本检查与注入
 codex-inject.py          命令列注入器
@@ -392,6 +405,7 @@ run.bat                  Windows 雙擊啟動（不依賴 .pyw 檔案關聯）
 test-hook.cjs            決策核心的測試
 test-build.cjs           RPC 組裝與模板落地的測試
 test-runtime.cjs         分片消息与自动重试完整流程的回归测试
+test-usage.cjs           用量计算、历史回填和开关联动测试
 test-transport.cjs       桌面应用服务、请求确认与投递异常的回归测试
 test-protocol.cjs        对照真实新版协议检查错误分类覆盖
 tests/                  注入版本升级、GUI 与 CLI 持续注入测试、真实协议样本
@@ -409,9 +423,11 @@ alternatives/            patch-codex-retry.py：识别倒计时表与 getter，�
 node test-hook.cjs
 node test-build.cjs
 node test-runtime.cjs
+node test-usage.cjs
 node --experimental-vm-modules test-transport.cjs
 node test-protocol.cjs
 python -m unittest discover -s tests -p 'test_*.py' -v
+python auto_compact_settings.py --selftest
 python codex_retry_gui.pyw --selftest
 python alternatives/patch-codex-retry.py --selftest
 ```
@@ -420,7 +436,8 @@ python alternatives/patch-codex-retry.py --selftest
 七個 policy 欄位必須是 `null`（不外帶 `permissions`）。
 
 未来版本的协议覆盖检查：`node test-protocol.cjs 路径/ErrorNotification.json`。
-打包校验会同时检查脚本版本与完整源码，只忽略 CRLF/LF 行尾差异；发布附带 EXE 的 SHA-256。
+安装 Python Playwright 和 Edge 后，可运行 `python tools/test-usage-ui.py --screenshots dist/usage-ui` 检查亮色、暗色、窄屏布局及会话切换。
+打包校验会同时检查主脚本版本及两份脚本的完整源码，只忽略 CRLF/LF 行尾差异。发布附带 EXE 的 SHA-256 校验值。
 
 ---
 

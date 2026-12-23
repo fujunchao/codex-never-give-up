@@ -1,4 +1,4 @@
-"""按轮次自动压缩的本地设置。"""
+"""自动压缩与 API 用量统计条共用的本地设置。"""
 import json
 import os
 import re
@@ -35,14 +35,19 @@ def parse_threshold(text):
     raise ValueError(f'请输入 {MIN_THRESHOLD}–{MAX_THRESHOLD} 的整数')
 
 
-def load_settings(path):
+def _read_document(path):
     try:
         with Path(path).open(encoding='utf-8') as file:
             data = json.load(file)
     except FileNotFoundError:
-        return CompactSettings()
+        return {}
     if not isinstance(data, dict):
-        raise ValueError('自动压缩设置格式无效')
+        raise ValueError('设置文件必须是 JSON 对象')
+    return data
+
+
+def load_settings(path):
+    data = _read_document(path)
     return CompactSettings(data.get('auto_compact_enabled', False),
                            data.get('auto_compact_threshold', DEFAULT_THRESHOLD))
 
@@ -50,14 +55,34 @@ def load_settings(path):
 def save_settings(path, settings):
     if not isinstance(settings, CompactSettings):
         raise TypeError('settings 必须是 CompactSettings')
+    _update_document(path, auto_compact_enabled=settings.enabled,
+                     auto_compact_threshold=settings.threshold)
+
+
+def load_usage_bar_enabled(path):
+    enabled = _read_document(path).get('api_usage_bar_enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('API 用量统计条开关必须是布尔值')
+    return enabled
+
+
+def save_usage_bar_enabled(path, enabled):
+    if type(enabled) is not bool:
+        raise ValueError('API 用量统计条开关必须是布尔值')
+    _update_document(path, api_usage_bar_enabled=enabled)
+
+
+def _update_document(path, **changes):
+    # 仅合并本次保存的字段，保留其他功能的设置，也不主动写入未配置的开关。
+    data = _read_document(path)
+    data.update(changes)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
             temp_path = Path(file.name)
-            json.dump({'auto_compact_enabled': settings.enabled,
-                       'auto_compact_threshold': settings.threshold}, file, indent=2)
+            json.dump(data, file, indent=2, ensure_ascii=False)
             file.write('\n')
         os.replace(temp_path, path)
     finally:

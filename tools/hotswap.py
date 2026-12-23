@@ -10,7 +10,7 @@ import aiohttp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from codex_hook import debug_owner_status, debug_port_owner_paths, install_hook
+from codex_hook import debug_owner_status, debug_port_owner_paths, install_hook, load_hook_source
 
 PORT = 9333
 
@@ -30,7 +30,7 @@ def current_codex_exe():
 
 
 async def main():
-    source = (ROOT / 'codex-retry-hook.js').read_text(encoding='utf-8')
+    source = load_hook_source(ROOT / 'codex-retry-hook.js')
     with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/json/list', timeout=5) as response:
         targets = [t for t in json.load(response) if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
     if not targets:

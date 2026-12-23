@@ -333,7 +333,8 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-12-23.codex-26.1218-v2";
+  const HOOK_VERSION = "2026-12-23.codex-26.1218-v3";
+  /* USAGE_BAR_MODULE */
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
   // 26.1106 的宿主会把大消息拆成 token 分片，window message 不再总是完整信封。
@@ -870,6 +871,8 @@
     if (!d || typeof d !== "object" || d.type !== "mcp-notification") return;
     if (d.hostId && d.hostId !== "local") return;
     const p = d.params || {};
+    // 统计只消费解码后的通知，异常不能打断重试和自动压缩。
+    try { usage.onEvent(d.method, p); } catch { note("用量事件格式异常，已跳过"); }
 
     if (d.method === "error" && p.threadId) {
       const kind = normKind(p.error && p.error.codexErrorInfo);
@@ -1202,9 +1205,10 @@
     }
   }
 
+  const usage = makeUsageBar({ rpc, readThread, decodeBase64Text, fiberOf, note });
   const timer = setInterval(sweep, 700);
   const mo = new MutationObserver(() => sweep());
-  mo.observe(document.documentElement, { childList: true, subtree: true });
+  mo.observe(document, { childList: true, subtree: true });
 
   window.__codexRetryHook = {
     version: HOOK_VERSION,
@@ -1246,6 +1250,8 @@
     autoCompactStatus,
     // GUI 和诊断脚本都可用这个别名读取当前设置。
     getAutoCompactStatus: autoCompactStatus,
+    setUsageBar: usage.setEnabled,
+    usageBarStatus: usage.status,
     recoverTemplate, // 手動救單一 thread（診斷用，例如 recoverTemplate('01a1...')）
     // 手動立刻重試某個 thread（救急/驗證用）：走跟自動路徑完全一樣的邏輯
     async retryNow(threadId) {
@@ -1261,6 +1267,7 @@
     stop() {
       if (stopped) return;
       stopped = true;
+      usage.stop();
       backgroundSend = false;
       RECOVER.enabled = false;
       for (const timer of autoCompactTimers.values()) clearTimeout(timer);

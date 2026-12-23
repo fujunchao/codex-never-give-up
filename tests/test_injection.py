@@ -4,6 +4,7 @@ import importlib.util
 import json
 import pathlib
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -12,7 +13,7 @@ import codex_hook
 from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook, install_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCE = (ROOT / 'codex-retry-hook.js').read_text(encoding='utf-8')
+SOURCE = codex_hook.load_hook_source(ROOT / 'codex-retry-hook.js')
 VERSION = hook_version(SOURCE)
 loader = importlib.machinery.SourceFileLoader('retry_gui', str(ROOT / 'codex_retry_gui.pyw'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -21,6 +22,33 @@ loader.exec_module(gui)
 
 
 class VersionLifecycleTests(unittest.TestCase):
+    def test_usage_switch_checks_version_and_confirms_actual_state(self):
+        javascript = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const expr = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const h = {version: 'old', stats: () => ({}), log: () => []};
+const run = code => vm.runInNewContext(code, {window: {__codexRetryHook: h}});
+assert.equal(JSON.parse(run(expr.stats)).usageBarEnabled, null);
+assert.equal(run(expr.on), null);
+let enabled = false;
+h.setUsageBar = v => {enabled = v};
+h.usageBarStatus = () => ({enabled});
+assert.equal(run(expr.on), null);
+assert.equal(enabled, false);
+h.version = expr.version;
+assert.equal(run(expr.on), true);
+assert.equal(JSON.parse(run(expr.stats)).usageBarEnabled, true);
+assert.equal(run(expr.off), false);
+h.setUsageBar = () => true;
+assert.equal(run(expr.on), false);
+"""
+        result = subprocess.run(['node', '-e', javascript], input=json.dumps({
+            'on': gui.usage_expr(True, VERSION), 'off': gui.usage_expr(False, VERSION),
+            'stats': gui.STATS_EXPR, 'version': VERSION,
+        }), text=True, encoding='utf-8', capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_upgrade_reload_and_manual_refresh(self):
         # 真实 hook 在隔离 JavaScript 环境中运行，不向任何 Codex 会话发送请求。
         javascript = r"""
@@ -125,6 +153,15 @@ class FakeSession:
 
 
 class InstallProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_current_page_syncs_offline_settings_without_freezing_future_reloads(self):
+        for value, expected in ((True, 'true'), (False, 'false'), (ValueError(), 'false')):
+            session = FakeSession(VERSION)
+            with patch.object(codex_hook, 'load_usage_bar_enabled', side_effect=[value]):
+                await install_hook(session, {'webSocketDebuggerUrl': 'ws://test'}, SOURCE)
+            registration, immediate = session.socket.messages[1:3]
+            self.assertEqual(registration['params']['source'], install_source(SOURCE))
+            self.assertTrue(immediate['params']['expression'].endswith(f'setUsageBar?.({expected});'))
+
     async def test_actual_runtime_version_is_required(self):
         target = {'webSocketDebuggerUrl': 'ws://test'}
         with self.assertRaisesRegex(RuntimeError, '版本不一致'):
@@ -138,7 +175,10 @@ class InstallProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
     def worker(self):
-        worker = gui.Worker()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with patch.object(gui, 'settings_path', return_value=pathlib.Path(folder.name) / 'settings.json'):
+            worker = gui.Worker()
         worker.exe = 'test-codex.exe'
         return worker
 
@@ -162,40 +202,108 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_managed_legacy_hook_is_recovered(self):
         worker = self.worker()
         worker.injected.add('managed')
-        values = [json.dumps({'version': None}), json.dumps({'version': VERSION})]
+        worker.usage_bar_enabled = True
+        values = [json.dumps({'version': None}), json.dumps({'version': VERSION, 'usageBarEnabled': False}), True]
         with patch.object(gui, 'page_targets', return_value=[{'id': 'managed'}]), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
-             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)), \
+             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)) as evaluate, \
              patch.object(gui, 'cdp_install', AsyncMock(return_value=True)) as installer:
             await worker.do_poll(None)
         installer.assert_awaited_once()
+        self.assertEqual(evaluate.await_args.args[2], gui.usage_expr(True, VERSION))
         self.assertEqual(self.state(worker)['state'], 'on')
 
     async def test_new_window_is_injected_after_original_window_closes(self):
         worker = self.worker()
         worker.injected.add('closed-window')
+        worker.usage_bar_enabled = True
+        values = [None, json.dumps({'version': VERSION, 'usageBarEnabled': False}), True]
         with patch.object(gui, 'page_targets', return_value=[{'id': 'new-window'}]), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
-             patch.object(gui, 'cdp_eval', AsyncMock(return_value=json.dumps({'version': VERSION}))), \
+             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)) as evaluate, \
              patch.object(gui, 'cdp_install', AsyncMock(return_value=True)) as installer:
             await worker.do_poll(None)
         installer.assert_awaited_once()
         self.assertIn('new-window', worker.injected)
+        self.assertEqual(evaluate.await_args.args[2], gui.usage_expr(True, VERSION))
         self.assertEqual(self.state(worker)['state'], 'on')
 
     async def test_managed_window_recovers_a_missing_hook_after_reload(self):
         worker = self.worker()
         worker.injected.add('reloaded-window')
+        values = [None, json.dumps({'version': VERSION, 'usageBarEnabled': True}), False]
         with patch.object(gui, 'page_targets', return_value=[{'id': 'reloaded-window'}]), \
              patch.object(gui, 'find_codex', return_value=worker.exe), \
              patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
-             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=[None, json.dumps({'version': VERSION})])), \
+             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)) as evaluate, \
              patch.object(gui, 'cdp_install', AsyncMock(return_value=True)) as installer:
             await worker.do_poll(None)
         installer.assert_awaited_once()
+        self.assertEqual(evaluate.await_args.args[2], gui.usage_expr(False, VERSION))
         self.assertEqual(self.state(worker)['state'], 'on')
+
+    def test_usage_switch_saved_while_offline_and_restored_after_save_failure(self):
+        worker = self.worker()
+        self.assertIs(worker.usage_bar_enabled, False)
+        worker.change_usage_bar(True)
+        self.assertTrue(worker.out.get_nowait()['saved'])
+        with patch.object(gui, 'settings_path', return_value=worker.compact_settings_path):
+            restarted = gui.Worker()
+        self.assertIs(restarted.usage_bar_enabled, True)
+        with patch.object(gui, 'save_usage_bar_enabled', side_effect=OSError('write failed')):
+            restarted.change_usage_bar(False)
+        self.assertIs(restarted.usage_bar_enabled, True)
+        self.assertEqual(restarted.out.get_nowait()['kind'], 'log')
+        self.assertEqual(restarted.out.get_nowait(), {'kind': 'usage-settings', 'enabled': True, 'saved': False})
+
+    async def test_already_running_hook_syncs_only_when_the_value_differs(self):
+        worker = self.worker()
+        worker.change_usage_bar(True)
+        targets = [{'id': 'first'}, {'id': 'second'}]
+        values = [json.dumps({'version': VERSION, 'usageBarEnabled': False}), True,
+                  json.dumps({'version': VERSION, 'usageBarEnabled': True})]
+        with patch.object(gui, 'page_targets', return_value=targets), \
+             patch.object(gui, 'find_codex', return_value=worker.exe), \
+             patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
+             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)) as evaluate, \
+             patch.object(gui, 'cdp_install', AsyncMock()) as installer:
+            await worker.do_poll(None)
+        installer.assert_not_awaited()
+        self.assertTrue(self.state(worker)['usage_synced'])
+        self.assertEqual(evaluate.await_count, 3)
+        self.assertEqual(evaluate.await_args_list[1].args, (None, targets[0], gui.usage_expr(True, VERSION)))
+
+    async def test_switch_rechecks_owner_before_writing_and_skips_stale_process(self):
+        worker = self.worker()
+        worker.injected.add('managed')
+        worker.last_debug_check = time.monotonic()
+        worker.debug_status = 'current'
+        value = json.dumps({'version': VERSION, 'usageBarEnabled': True})
+        with patch.object(gui, 'find_codex', return_value=worker.exe), \
+             patch.object(gui, 'debug_port_owner_paths', return_value=['old-codex.exe']), \
+             patch.object(gui, 'page_targets', return_value=[{'id': 'managed'}]), \
+             patch.object(gui, 'cdp_eval', AsyncMock(return_value=value)) as evaluate:
+            await worker.do_poll(None)
+        evaluate.assert_awaited_once_with(None, {'id': 'managed'}, gui.STATS_EXPR)
+        self.assertEqual(self.state(worker)['state'], 'outdated')
+
+    async def test_sync_failure_does_not_disable_retry_and_is_retried_next_poll(self):
+        worker = self.worker()
+        worker.change_usage_bar(True)
+        value = json.dumps({'version': VERSION, 'usageBarEnabled': False})
+        values = [value, OSError('closed'), value, True]
+        with patch.object(gui, 'find_codex', return_value=worker.exe), \
+             patch.object(gui, 'debug_port_owner_paths', return_value=[worker.exe]), \
+             patch.object(gui, 'page_targets', return_value=[{'id': 'managed'}]), \
+             patch.object(gui, 'cdp_eval', AsyncMock(side_effect=values)):
+            await worker.do_poll(None)
+            first = self.state(worker)
+            self.assertEqual(first['state'], 'on')
+            self.assertFalse(first['usage_synced'])
+            await worker.do_poll(None)
+            self.assertTrue(self.state(worker)['usage_synced'])
 
     async def test_old_codex_process_is_reported_even_when_hook_version_is_current(self):
         worker = self.worker()

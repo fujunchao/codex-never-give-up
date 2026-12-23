@@ -2,8 +2,27 @@
 import asyncio
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
+
+from auto_compact_settings import load_usage_bar_enabled, settings_path
+
+
+USAGE_MODULE_NAME = 'codex-usage-bar.js'
+USAGE_MODULE_MARKER = '/* USAGE_BAR_MODULE */'
+
+
+def load_hook_source(path):
+    """从同一目录读取主脚本和用量条，组装成可独立运行的注入源码。"""
+    path = Path(path)
+    source = path.read_text(encoding='utf-8')
+    if source.count(USAGE_MODULE_MARKER) != 1:
+        raise ValueError('主脚本必须包含且只包含一个 USAGE_BAR_MODULE 标记')
+    usage = path.with_name(USAGE_MODULE_NAME).read_text(encoding='utf-8')
+    if not usage.strip():
+        raise ValueError(f'{USAGE_MODULE_NAME} 为空')
+    return source.replace(USAGE_MODULE_MARKER, usage)
 
 
 def debug_owner_status(owner_paths, current_exe):
@@ -74,6 +93,14 @@ def install_source(source, force=False):
 async def install_hook(session, target, source, force=True):
     expected = hook_version(source)
     wrapped = install_source(source)
+    # 命令行和热换也要应用离线时保存的设置。重载脚本沿用窗口中最后一次切换的值。
+    try:
+        enabled = load_usage_bar_enabled(settings_path())
+    except (OSError, ValueError):
+        enabled = False
+    current = install_source(source, force=force) + (
+        f';\nwindow.__codexRetryHook?.setUsageBar?.({json.dumps(enabled)});'
+    )
     async with session.ws_connect(target["webSocketDebuggerUrl"], max_msg_size=0, timeout=15) as ws:
         call_id = 0
 
@@ -90,7 +117,7 @@ async def install_hook(session, target, source, force=True):
 
         await call("Page.enable")
         await call("Page.addScriptToEvaluateOnNewDocument", {"source": wrapped})
-        result = await call("Runtime.evaluate", {"expression": install_source(source, force=force)})
+        result = await call("Runtime.evaluate", {"expression": current})
         if result.get("exceptionDetails"):
             raise RuntimeError(result["exceptionDetails"].get("text", "注入脚本执行失败"))
         result = await call("Runtime.evaluate", {

@@ -17,7 +17,7 @@
 import asyncio, json, pathlib, subprocess, sys, time, urllib.error, urllib.request
 
 import aiohttp
-from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook
+from codex_hook import debug_owner_status, debug_port_owner_paths, hook_version, install_hook, load_hook_source
 
 HOOK = pathlib.Path(__file__).with_name('codex-retry-hook.js')
 PORT = 9333
@@ -101,7 +101,7 @@ async def inject_into(session, target, src, force=True):
     return f"OK   {target.get('url','?')}  (版本={version})"
 
 async def run():
-    src = HOOK.read_text(encoding='utf-8')
+    src = load_hook_source(HOOK)
     version = hook_version(src)
     exe = app_exe()
 

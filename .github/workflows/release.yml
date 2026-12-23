@@ -40,6 +40,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node test-runtime.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node test-usage.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-vm-modules test-transport.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node test-protocol.cjs
@@ -59,6 +61,7 @@ jobs:
         run: |
           pyinstaller --onefile --noconsole --name "codex-never-give-up" `
                       --icon icon.ico --add-data "codex-retry-hook.js;." `
+                      --add-data "codex-usage-bar.js;." `
                       codex_retry_gui.pyw
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -89,15 +92,24 @@ jobs:
             dist/codex-never-give-up.exe
             dist/SHA256SUMS.txt
 
+      - name: Prepare release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $notes = "docs/releases/$env:GITHUB_REF_NAME.md"
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            Copy-Item -LiteralPath $notes -Destination dist/RELEASE.md
+          } else {
+            # 兼容没有独立发布说明的旧标签。
+            "下载 Windows 版 codex-never-give-up.exe，使用 SHA256SUMS.txt 校验文件完整性。" |
+              Set-Content -LiteralPath dist/RELEASE.md -Encoding utf8
+          }
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          # 使用内联说明，避免新标签尚未创建同名 docs/releases 文件时发布失败。
-          body: |
-            Windows EXE build for `${{ github.ref_name }}`.
-
-            下载 `codex-never-give-up.exe`，并使用同目录的 `SHA256SUMS.txt` 校验文件完整性。
+          body_path: dist/RELEASE.md
           files: |
             dist/codex-never-give-up.exe
             dist/SHA256SUMS.txt

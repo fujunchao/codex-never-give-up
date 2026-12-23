@@ -28,6 +28,18 @@ class FakeResponse:
 
 
 class HotSwapOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hotswap_includes_usage_module(self):
+        current = pathlib.Path('ChatGPT.exe')
+        with patch.object(hotswap, 'current_codex_exe', return_value=current), \
+             patch.object(hotswap, 'debug_port_owner_paths', return_value=[str(current)]), \
+             patch.object(hotswap.urllib.request, 'urlopen', return_value=FakeResponse()), \
+             patch.object(hotswap, 'install_hook', AsyncMock(return_value='test')) as installer:
+            await hotswap.main()
+        installer.assert_awaited_once()
+        source = installer.await_args.args[2]
+        self.assertIn((ROOT / 'codex-usage-bar.js').read_text(encoding='utf-8'), source)
+        self.assertNotIn('/* USAGE_BAR_MODULE */', source)
+
     async def test_hotswap_refuses_old_codex_process(self):
         current = pathlib.Path(
             r'C:\Program Files\WindowsApps\OpenAI.Codex_26.1212\app\ChatGPT.exe')

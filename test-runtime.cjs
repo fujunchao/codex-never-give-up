@@ -142,7 +142,9 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
     TextDecoder,
     Uint8Array,
   });
-  vm.runInContext(fs.readFileSync(require.resolve('./codex-retry-hook.js'), 'utf8'), context, { importModuleDynamically });
+  const source = fs.readFileSync(require.resolve('./codex-retry-hook.js'), 'utf8')
+    .replace('/* USAGE_BAR_MODULE */', () => fs.readFileSync(require.resolve('./codex-usage-bar.js'), 'utf8'));
+  vm.runInContext(source, context, { importModuleDynamically });
   return {
     hook: window.__codexRetryHook,
     window,
