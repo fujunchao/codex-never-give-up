@@ -59,7 +59,8 @@ function chunkMessage(message, transferId, { stringReferences = false, reference
 
 function createRuntime({ chunked = true, chunkedThread = false, directInput = true,
                          settings = SETTINGS, responseDelay = 0, startDelay = 0, stored = new Map(),
-                         startOutcome = 'success', rejectRead = false, importModuleDynamically } = {}) {
+                         startOutcome = 'success', rejectRead = false, importModuleDynamically,
+                         history, compactError = false, threadStatus } = {}) {
   let clock = 1_000_000;
   let nextId = 0;
   const listeners = new Map();
@@ -86,7 +87,8 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
         const sharedLongString = chunkedThread ? 'x'.repeat(524_289) : undefined;
         const response = { type: 'mcp-response', message: {
           id: message.request.id,
-          result: { thread: { id: message.request.params.threadId, cwd: settings.cwd, path: 'C:\\sessions\\rollout.jsonl',
+          result: { thread: { id: message.request.params.threadId, cwd: settings.cwd, status: threadStatus,
+            path: history ? 'C:\\sessions\\rollout-test-' + message.request.params.threadId + '.jsonl' : 'C:\\sessions\\rollout.jsonl',
             environments: [{ cwd: settings.cwd }], canAcceptDirectInput: directInput,
             ...(chunkedThread ? { retainedInstructions: sharedLongString, repeatedInstructions: sharedLongString } : {}) } },
         } };
@@ -94,9 +96,12 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
           stringReferences: true, referenceMinLength: 524_289, chunkSize: 300_000,
         }) : [response];
         packets.forEach((data, index) => schedule(() => emit('message', { data }), responseDelay + index));
+      } else if (message.type === 'mcp-request' && message.request.method === 'fs/getMetadata') {
+        const result = { isFile: true, isSymlink: false, sizeBytes: Buffer.byteLength(history || '') };
+        schedule(() => emit('message', {data:{type:'mcp-response', message:{id: message.request.id, result}}}), responseDelay);
       } else if (message.type === 'mcp-request' && message.request.method === 'fs/readFile') {
         const response = { type: 'mcp-response', message: { id: message.request.id, result: {
-          dataBase64: Buffer.from(JSON.stringify({ type: 'event_msg', payload: {
+          dataBase64: Buffer.from(history || JSON.stringify({ type: 'event_msg', payload: {
             type: 'thread_settings_applied', thread_settings: settings,
           } })).toString('base64'),
         } } };
@@ -115,7 +120,7 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
       } else if (message.type === 'mcp-request' && message.request.method === 'thread/compact/start') {
         const id = message.request.id;
         schedule(() => emit('message', { data: { type: 'mcp-response', hostId: 'local',
-          message: { id, result: { threadId: message.request.params.threadId, status: 'started' } } } }), startDelay);
+          message: compactError ? {id, error: {code:-32600}} : {id, result:{}} } }), startDelay);
       }
       // 新版应用以 start / chunk / end 分片传回大文件，旧脚本因此误判没有响应。
       return Promise.resolve();
@@ -387,7 +392,11 @@ async function testAutoCompact() {
   // RPC 参数对象来自隔离的 VM realm，不能用 deepStrictEqual 比较原型。
   assert.equal(compact[0].request.params.threadId, THREAD_ID);
   assert.deepEqual(Object.keys(compact[0].request.params), ['threadId']);
-  assert.equal(runtime.hook.autoCompactStatus().counts[THREAD_ID], undefined, '压缩确认后计数归零');
+  assert.equal(runtime.hook.autoCompactStatus().counts[THREAD_ID], 2, '受理压缩请求不等于压缩成功');
+  finishCompact(runtime);
+  await runtime.advance(2000);
+  assert.equal(runtime.hook.autoCompactStatus().counts[THREAD_ID], undefined, '压缩成功后计数归零');
+  assert.equal(runtime.starts().length, 0, '已经正常结束的任务不能自动续跑');
 
   const stored = new Map();
   const original = createRuntime({ stored });
@@ -429,8 +438,176 @@ async function testAutoCompact() {
   console.log('ok  (自动压缩默认开启、保存开关与阈值、回合计数、原生压缩 RPC 与 100 轮兜底)');
 }
 
+function notify(runtime, method, data, threadId = THREAD_ID) {
+  runtime.emit('message', {data:{type:'mcp-notification', method, params:{threadId, ...data}}});
+}
+function turn(runtime, id, status = 'inProgress', extra = {}) {
+  notify(runtime, status === 'inProgress' ? 'turn/started' : 'turn/completed',
+    {turn:{id, status, items:[], ...extra}});
+}
+function markCompact(runtime, method, turnId = 'summary') {
+  notify(runtime, method, {turnId, item:{id:'summary-item', type:'contextCompaction'}});
+}
+function finishCompact(runtime, status = 'completed') {
+  turn(runtime, 'summary');
+  markCompact(runtime, 'item/started');
+  markCompact(runtime, 'item/completed');
+  turn(runtime, 'summary', status);
+}
+function usageUpdate(runtime, n, turnId = TURN_ID) {
+  notify(runtime, 'thread/tokenUsage/updated', {turnId, tokenUsage:{
+    total:{totalTokens:n*100}, last:{totalTokens:100, outputTokens:10},
+  }});
+}
+const compactions = r => r.requests.filter(m => m.request.method === 'thread/compact/start');
+const limitError = {codexErrorInfo:'other', message: JSON.stringify({error:{
+  type:'invalid_request_error', code:'session_turn_limit_exceeded',
+  message:'当前会话模型已回复 100 轮，达到上限。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.',
+}})};
+async function hitLimit(r, completedOnly = false) {
+  turn(r, TURN_ID);
+  if (!completedOnly) notify(r,'error',{turnId:TURN_ID,error:limitError,willRetry:false});
+  turn(r,TURN_ID,'failed',{error:limitError});
+  await r.advance(500);
+  assert.equal(compactions(r).length, 1, '同一上限错误的两种通知只触发一次压缩');
+}
+async function testCompactResume() {
+  const status = {type:'systemError'};
+  const r = createRuntime({chunked:false,threadStatus:status});
+  await hitLimit(r);
+  turn(r, 'summary');
+  markCompact(r,'item/started');
+  usageUpdate(r,1,'summary');
+  await r.advance(134000);
+  assert.equal(r.starts().length,0,'实测压缩耗时超过两分钟，不能按固定延时续跑');
+  markCompact(r,'item/completed');
+  await r.advance(2000);
+  assert.equal(r.starts().length,0,'需等待整个压缩回合成功结束');
+  status.type = 'idle';
+  turn(r,'summary','completed');
+  notify(r,'thread/compacted',{turnId:'summary'});
+  turn(r,'summary','completed');
+  await r.advance(4000);
+  assert.equal(r.starts().length,1,'压缩成功后应继续一次');
+  const params = r.starts()[0].request.params;
+  assert.equal(params.threadId,THREAD_ID);
+  assert.equal(params.input.length,0,'不应重复用户消息');
+  assert.equal(params.turnTrigger,'capacity_retry_manual');
+  assert.equal(params.permissions,null);
+  assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],undefined);
+  turn(r,'resumed');
+  turn(r,'resumed','failed',{error:limitError});
+  await r.advance(3000);
+  assert.equal(compactions(r).length,1,'无新进展再次超限时不能无限循环');
+
+  const delayed = createRuntime({chunked:false,responseDelay:100});
+  await hitLimit(delayed);
+  finishCompact(delayed);
+  await delayed.advance(370);
+  newTurn(delayed);
+  await delayed.advance(3000);
+  assert.equal(delayed.starts().length,0,'查询空闲状态期间有新回合时不能再启动');
+  const early = createRuntime({chunked:false,startDelay:1500});
+  await hitLimit(early);
+  finishCompact(early);
+  await early.advance(500);
+  assert.equal(early.starts().length,0,'未确认压缩请求前不能续跑');
+  await early.advance(4000);
+  assert.equal(early.starts().length,1,'压缩通知先于请求响应也应成功续跑');
+
+  for (const variant of ['拒绝','中断','失败','关闭','新消息','忙碌','子会话','停止','手动压缩','再次超限']) {
+    const threadStatus = {type:'idle'};
+    const test = createRuntime({chunked:false,compactError:variant==='拒绝',directInput:variant!=='子会话',threadStatus});
+    if (variant==='子会话') {
+      turn(test,TURN_ID);
+      turn(test,TURN_ID,'failed',{error:limitError});
+      await test.advance(2000);
+      assert.equal(compactions(test).length,0,'不能中断不接受直接输入的子会话');
+      continue;
+    }
+    if (variant !== '手动压缩') await hitLimit(test, true);
+    if (variant==='忙碌') threadStatus.type = 'active';
+    if (variant==='再次超限') {
+      turn(test,'summary');
+      markCompact(test,'item/started');
+      notify(test,'error',{turnId:'summary',willRetry:false,error:limitError});
+      turn(test,'summary','failed',{error:limitError});
+    } else {
+      finishCompact(test,variant==='中断'?'interrupted':variant==='失败'?'failed':'completed');
+    }
+    if (variant==='关闭') test.hook.setAutoCompact(false);
+    if (variant==='停止') test.hook.stop();
+    if (variant==='新消息') newTurn(test);
+    await test.advance(60000);
+    assert.equal(test.starts().length,0,variant+'不能触发自动续跑');
+    assert.equal(compactions(test).length,variant==='手动压缩'?0:1,variant+'不能循环压缩');
+  }
+  console.log('ok  (100 轮错误、压缩完成后续跑一次、压缩失败与用户介入保护)');
+}
+async function testCompactProgress() {
+  const history = [
+    {type:'session_meta',payload:{id:THREAD_ID}},
+    {type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{total_tokens:100}}}},
+    {type:'compacted',payload:{}},
+    ...[1,2,2,3,4].map(n=>({type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{total_tokens:n*100}}}})),
+    {type:'event_msg',payload:{type:'item_completed',item:{type:'WebSearch',id:'search'}}},
+  ].map(e=>JSON.stringify(e)).join('\n');
+  const r = createRuntime({chunked:false,history});
+  r.hook.setUsageBar(false);
+  r.hook.setAutoCompact(true,5);
+  turn(r,TURN_ID);
+  usageUpdate(r,4);
+  usageUpdate(r,4);
+  await r.advance(1500);
+  assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],4,'历史与实时通知重叠、压缩前记录、相同累计用量都不能重复计数');
+  const tool = {turnId:TURN_ID,item:{type:'commandExecution',id:'cmd'}};
+  notify(r,'item/started',tool);
+  usageUpdate(r,5);
+  await r.advance(3000);
+  assert.equal(compactions(r).length,0,'工具执行中不能压缩');
+  notify(r,'item/completed',tool);
+  await r.advance(1000);
+  assert.equal(compactions(r).length,1,'一个用户回合内也能达到模型轮次阈值');
+  turn(r,TURN_ID,'interrupted');
+  finishCompact(r);
+  await r.advance(3000);
+  assert.equal(r.starts().length,1,'原生压缩打断的未完成任务应接续');
+  const stopped = createRuntime();
+  stopped.hook.setAutoCompact(true,1);
+  turn(stopped,TURN_ID);
+  usageUpdate(stopped,1);
+  turn(stopped,TURN_ID,'interrupted');
+  await stopped.advance(3000);
+  assert.equal(compactions(stopped).length,0,'用户中止后不能启动压缩');
+  const manual = createRuntime();
+  manual.hook.setAutoCompact(true,1);
+  turn(manual,TURN_ID);
+  usageUpdate(manual,1);
+  notify(manual,'thread/status/changed',{status:{type:'active',activeFlags:['waitingOnApproval']}});
+  await manual.advance(1500);
+  assert.equal(compactions(manual).length,0,'等待审批时不能压缩');
+  notify(manual,'thread/status/changed',{status:{type:'active',activeFlags:[]}});
+  await manual.advance(1000);
+  assert.equal(compactions(manual).length,1);
+  finishCompact(manual,'failed');
+  await manual.advance(3000);
+  assert.equal(manual.hook.autoCompactStatus().counts[THREAD_ID],1,'失败时不清零');
+  assert.equal(manual.starts().length,0);
+  const search = createRuntime();
+  turn(search,TURN_ID);
+  const event = {turnId:TURN_ID,item:{type:'webSearch',id:'search-1'}};
+  notify(search,'item/completed',event);
+  notify(search,'item/completed',event);
+  usageUpdate(search,1);
+  turn(search,TURN_ID,'completed');
+  assert.equal(search.hook.autoCompactStatus().counts[THREAD_ID],2,'搜索按标识去重，任务结束不重复计数');
+  console.log('ok  (跨重启恢复、单任务多轮、工具执行保护与阈值续跑)');
+}
+
 async function main() {
   testStringReferences();
+  await testCompactResume();
+  await testCompactProgress();
   await testAutoCompact();
   await testDelivery();
   await testThreadIsolation();

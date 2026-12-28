@@ -3,6 +3,7 @@
 
   pythonw codex_retry_gui.pyw              直接跑
   python  codex_retry_gui.pyw --selftest   自我檢查（不開視窗）
+  python  codex_retry_gui.pyw --attach-existing   仅连接已运行的 Codex，不关闭或重启应用
 """
 import asyncio, json, os, queue, subprocess, sys, threading, time
 import urllib.request
@@ -260,10 +261,10 @@ class Worker(threading.Thread):
             while True:
                 if c == 'quit':
                     return
-                if c == 'inject':
+                if c in ('inject', 'attach-existing'):
                     try:
                         if self.exe:
-                            await self.do_inject(s)
+                            await self.do_inject(s, existing_only=c == 'attach-existing')
                         else:
                             self.say('log', line='沒有 Codex 路徑，注入已略過')
                     except Exception as e:
@@ -404,7 +405,7 @@ class Worker(threading.Thread):
                  clicks=len(self.seen_clicks), log=lines, version=self.expected_version,
                  usage_synced=usage_synced, compact_synced=compact_synced)
 
-    async def do_inject(self, s):
+    async def do_inject(self, s, *, existing_only=False):
         await self.refresh_install_path(force=True)
         if not self.exe:
             self.say('state', state='error', msg='找不到当前注册的 Codex 安装')
@@ -420,6 +421,9 @@ class Worker(threading.Thread):
             if await self.inspect_debug_owner(force=True) != 'current':
                 self.say('state', state='outdated', msg=self.debug_owner_message())
                 return
+        elif existing_only:
+            self.say('state', state='off', msg='未找到可连接的 Codex 窗口，已保留当前应用状态')
+            return
         else:
             pids = live_pids()
             if pids:
@@ -526,14 +530,14 @@ def build(root, worker):
     enabled_var = tk.BooleanVar(value=worker.compact_settings.enabled)
     threshold_var = tk.StringVar(value=str(worker.compact_settings.threshold))
     compact_toggle = tk.Checkbutton(
-        compact, text='达到阈值后自动压缩（关闭时也关闭 100 轮兜底）',
+        compact, text='达到阈值或上限时自动压缩，成功后继续未完成的任务',
         variable=enabled_var, bg='#16181d', fg='#e8eaed',
         activebackground='#16181d', activeforeground='#e8eaed',
         selectcolor='#232730', anchor='w', cursor='hand2')
     compact_toggle.pack(fill='x', padx=8, pady=(5, 2))
     compact_row = tk.Frame(compact, bg='#16181d')
     compact_row.pack(fill='x', padx=8, pady=(1, 6))
-    tk.Label(compact_row, text='压缩轮次（1–99）', bg='#16181d', fg='#c5cad1',
+    tk.Label(compact_row, text='估算模型轮次（1–99）', bg='#16181d', fg='#c5cad1',
              font=(FONT, 9)).pack(side='left')
     threshold = tk.Spinbox(compact_row, from_=1, to=99, width=5, textvariable=threshold_var,
                            justify='center', bg='#0f1114', fg='#e8eaed',
@@ -549,7 +553,7 @@ def build(root, worker):
     compact_save.pack(side='right')
     initial_mode = '已开启' if worker.compact_settings.enabled else '已关闭'
     compact_status = tk.Label(compact,
-                              text=f'{initial_mode}，每 {worker.compact_settings.threshold} 轮自动压缩',
+                              text=f'{initial_mode}，约每 {worker.compact_settings.threshold} 轮自动压缩',
                               bg='#16181d',
                               fg='#8a9099', font=(FONT, 8), anchor='w')
     compact_status.pack(fill='x', padx=8, pady=(0, 5))
@@ -639,7 +643,7 @@ def build(root, worker):
                             compact_status.configure(text='已保存，等待窗口同步', fg='#e8a33d')
                         elif compact_status.cget('text') == '已保存，等待窗口同步':
                             mode = '已开启' if enabled_var.get() else '已关闭'
-                            compact_status.configure(text=f'{mode}，每 {worker.compact_settings.threshold} 轮自动压缩',
+                            compact_status.configure(text=f'{mode}，约每 {worker.compact_settings.threshold} 轮自动压缩',
                                                      fg='#2ecc71')
                     col = COLORS.get(m['state'], COLORS['off'])
                     dot.itemconfig(circle, fill=col)
@@ -672,7 +676,7 @@ def build(root, worker):
                         threshold_var.set(str(m.get('threshold', DEFAULT_THRESHOLD)))
                     if m.get('applied'):
                         mode = '已开启' if m.get('enabled') else '已关闭'
-                        compact_status.configure(text=f'{mode}，每 {m.get("threshold")} 轮自动压缩',
+                        compact_status.configure(text=f'{mode}，约每 {m.get("threshold")} 轮自动压缩',
                                                  fg='#2ecc71')
                     else:
                         compact_status.configure(text=m.get('error', '设置应用失败'), fg='#e74c3c')
@@ -804,6 +808,8 @@ def selftest():
 def main():
     import tkinter as tk
     w = Worker()
+    if '--attach-existing' in sys.argv:
+        w.cmd.put('attach-existing')
     w.start()
     root = tk.Tk()
     build(root, w)

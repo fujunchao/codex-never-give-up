@@ -215,6 +215,16 @@ class GuiPollingTests(unittest.IsolatedAsyncioTestCase):
             messages.append(worker.out.get_nowait())
         return [m for m in messages if m['kind'] == 'state'][-1]
 
+    async def test_attach_existing_never_restarts_codex_when_port_is_missing(self):
+        worker = self.worker()
+        with patch.object(gui, 'page_targets', return_value=[]), \
+             patch.object(gui, 'find_codex', return_value=worker.exe), \
+             patch.object(gui, 'live_pids') as pids, patch.object(gui, 'launch_codex') as launch:
+            await worker.do_inject(None, existing_only=True)
+        self.assertEqual(self.state(worker)['state'], 'off')
+        pids.assert_not_called()
+        launch.assert_not_called()
+
     async def test_unmanaged_legacy_hook_is_reported_without_silent_upgrade(self):
         worker = self.worker()
         with patch.object(gui, 'page_targets', return_value=[{'id': 'legacy'}]), \

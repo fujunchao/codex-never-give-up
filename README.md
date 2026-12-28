@@ -10,13 +10,12 @@
 
 ## 当前版本兼容性
 
-`v1.10.1` 首次使用时默认开启**按轮次自动压缩**和 [API 用量统计条](#api-用量统计条)。两个开关可独立切换，点击即保存。升级时保留已保存的开关状态和自定义压缩轮次。
-适配的 Windows Codex MSIX 版本仍为 `26.1218.6710.0`。
+`v1.11.0` 新增[自动压缩后继续工作](#自动压缩后继续工作)。长任务达到设定的模型轮数或触发服务端 100 轮上限时，程序会自动压缩，并在压缩成功后继续未完成的任务。升级时保留已保存的开关状态和自定义压缩轮次。
 
-脚本版本为 `2026-12-23.codex-26.1218-v4`，覆盖当前协议的 28 种错误和 2 种旧版错误。
-详见[本版发布说明](docs/releases/v1.10.1.md)和[26.1218.5643.0 后台重试兼容性报告](docs/compatibility-26.1218.5643.0.md)。
+脚本版本为 `2026-12-28.codex-26.1218-v5`，已在 Windows Codex MSIX `26.1218.6710.0` 上验证。
+详见[v1.11.0 发布说明](docs/releases/v1.11.0.md)和[26.1218.5643.0 后台重试兼容性报告](docs/compatibility-26.1218.5643.0.md)。
 
-Windows 用户可[下载 v1.10.1 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.10.1/codex-never-give-up.exe)，并在[发布页](https://github.com/fujunchao/codex-never-give-up/releases/tag/v1.10.1)获取校验文件。
+Windows 用户可[下载 v1.11.0 EXE](https://github.com/fujunchao/codex-never-give-up/releases/download/v1.11.0/codex-never-give-up.exe)，并在[发布页](https://github.com/fujunchao/codex-never-give-up/releases/tag/v1.11.0)获取校验文件。
 替换旧 EXE 后点击“重新注入”。源码更新不会自动改变旧 EXE 内嵌的脚本。
 已有调试端口时，源码用户也可运行 `python tools/hotswap.py` 热换，无需重启 Codex。
 
@@ -72,12 +71,22 @@ pythonw codex_retry_gui.pyw
 首次使用时，“按轮次自动压缩”和“API 用量统计条”均默认开启。切换任一开关后会自动保存并同步到已注入的 Codex 窗口。
 成功注入后，程序会在 `%LOCALAPPDATA%\codex-never-give-up\settings.json` 中补齐缺少的设置。已明确关闭的功能会保持关闭，已保存的压缩轮次也会保留。
 
-自动压缩默认每 **95 轮**触发一次。修改轮次（**1–99 轮**）后仍需点击“保存”。关闭自动压缩后，达到 Codex 100 轮上限也不会自动发起压缩。
+自动压缩默认设为 **95 轮**。修改轮次（**1–99 轮**）后仍需点击“保存”。关闭自动压缩会同时关闭上限兜底和压缩后自动续跑。
 
 找不到 Codex 安裝路徑時按鈕是灰的，不會亂跑。
 
 > 不能直接 `CreateProcess` `WindowsApps\...\ChatGPT.exe`（會 WinError 5 存取被拒，畫面卡在「啟動 Codex」）。
 > 必須走 `IApplicationActivationManager`，參數才會進 Chromium。
+
+### 自动压缩后继续工作
+
+开启“按轮次自动压缩”后，长任务可以在同一会话内接着做。一个用户任务可能包含多次模型请求。脚本按增长的累计用量和去重的网页搜索次数估算模型轮数。重启后检测到旧用量时，会尝试从该会话的本地记录恢复上次压缩以来的轮数。文件超过 16 MB 或不可读时沿用本地计数。用量条可以独立关闭。
+
+- 达到阈值后，脚本会避开已知的工具执行、等待审批和等待输入阶段。服务端的计数规则可能不同。若仍收到 100 轮上限错误，脚本会再尝试按错误触发压缩。
+- 原生压缩会结束当前回合，界面可能短暂显示中断。脚本等到对应压缩项和压缩回合都成功后，检查原会话是否空闲。未完成的工作会通过一次空输入继续，沿用摘要和会话设置，不重复发送用户消息。
+- 正常完成、用户主动停止、手动压缩、压缩失败或已有新回合时，不自动续跑。压缩期间请保持窗口和脚本运行。未确认压缩成功、续跑后没有新进展又触顶时，脚本会停止自动处理，避免重复提交。
+
+更新时先退出旧版启动器，避免旧版将脚本换回去。已开启调试端口时可运行 `pythonw codex_retry_gui.pyw --attach-existing`。该参数只连接已有窗口，未找到窗口时会保留当前应用状态。
 
 ### API 用量统计条
 
@@ -201,7 +210,7 @@ Codex 自己发送；乱序、不完整、超限及过期的数据会丢弃。�
 `node test-runtime.cjs` 会隔离回放这条真实令牌限流错误，覆盖完整自动重试路径，
 并检查旧版完整消息、分片通知、子代理及配额错误。构建 EXE 前也运行此测试。
 这项修复首次随 v1.4.0 发布；当前请用 `__codexRetryHook.version` 确认脚本为
-`2026-12-23.codex-26.1218-v4`。
+`2026-12-28.codex-26.1218-v5`。
 已经运行的旧 EXE 包含旧脚本，需要使用重新构建的 EXE；更新仓库源码不会改变旧 EXE。
 
 ### 分類靠 i18n key，不靠按鈕文字
@@ -348,6 +357,7 @@ GUI 只把已注册 AppX 包的安装路径作为版本基准，包信息查询�
 ```js
 __codexRetryHook.stats()               // 各路徑按了幾次
 __codexRetryHook.log()                 // 動作紀錄
+__codexRetryHook.autoCompactStatus()   // 自动压缩开关、阈值和各会话估算轮数
 __codexRetryHook.threads()             // 目前帶著錯誤狀態的 thread（含背景）
 __codexRetryHook.templates()           // 已快取的 per-thread 模板
 __codexRetryHook.health()              // 掃描次數 / 頁面可見性（診斷節流）
@@ -445,7 +455,7 @@ python alternatives/patch-codex-retry.py --selftest
 ## 已知限制
 
 - **Codex 每次重開都要重新注入。**（換來的是 Codex 更新不會蓋掉它）
-- 背景重送需要該 thread 有模板。26.1027 之後模板只能靠 rollout 重建
+- 普通错误的背景重送需要該 thread 有模板。压缩后续跑直接沿用已加载会话的设置。26.1027 之後模板只能靠 rollout 重建
   （送出方向的 CustomEvent 已不帶 `mcp-request`），所以需要該對話有 rollout 檔；
   救不到就只記錄不送出。
 - `setMinimalFallback(true)` 是給沒模板的舊 thread 用的退路，**預設關閉且未經實測** ——
