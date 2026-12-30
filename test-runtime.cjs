@@ -60,7 +60,7 @@ function chunkMessage(message, transferId, { stringReferences = false, reference
 function createRuntime({ chunked = true, chunkedThread = false, directInput = true,
                          settings = SETTINGS, responseDelay = 0, startDelay = 0, stored = new Map(),
                          startOutcome = 'success', rejectRead = false, importModuleDynamically,
-                         history, compactError = false, threadStatus } = {}) {
+                         history, compactError = false, threadStatus, readItems, latestTurn } = {}) {
   let clock = 1_000_000;
   let nextId = 0;
   const listeners = new Map();
@@ -96,6 +96,11 @@ function createRuntime({ chunked = true, chunkedThread = false, directInput = tr
           stringReferences: true, referenceMinLength: 524_289, chunkSize: 300_000,
         }) : [response];
         packets.forEach((data, index) => schedule(() => emit('message', { data }), responseDelay + index));
+      } else if (message.request?.method === 'thread/items/read' || message.request?.method === 'thread/turns/list') {
+        const {id, method, params} = message.request;
+        const result = method === 'thread/items/read' ? readItems?.(params) : latestTurn?.(params);
+        const reply = result ? {id, result} : {id, error:{code:-32601}};
+        schedule(() => emit('message', {data:{type:'mcp-response', message:reply}}), responseDelay);
       } else if (message.type === 'mcp-request' && message.request.method === 'fs/getMetadata') {
         const result = { isFile: true, isSymlink: false, sizeBytes: Buffer.byteLength(history || '') };
         schedule(() => emit('message', {data:{type:'mcp-response', message:{id: message.request.id, result}}}), responseDelay);
@@ -604,8 +609,355 @@ async function testCompactProgress() {
   console.log('ok  (跨重启恢复、单任务多轮、工具执行保护与阈值续跑)');
 }
 
+// 桌面窗口会只转发开始通知。回合结束时 items 也可能为空，完整项需从本地服务读取。
+const savedCompact = () => ({data:[{id:'summary',status:'completed',itemsView:'full',
+  items:[{type:'contextCompaction',id:'summary-item'}]}]});
+function sparseSummary(r) {
+  turn(r,'summary');
+  markCompact(r,'item/started');
+  usageUpdate(r,101,'summary');
+  turn(r,'summary','completed');
+}
+async function testDesktopCompaction() {
+  const status = {type:'active',activeFlags:[]};
+  for (const threshold of [95,99]) {
+    const items = new Map();
+    const r = createRuntime({threadStatus:status,chunked:false,readItems:({threadId,turnId,itemIds})=>{
+      assert.equal(threadId,THREAD_ID);
+      assert.equal(turnId,TURN_ID);
+      assert.ok(itemIds.length <= 100);
+      return {data:itemIds.map(id=>items.get(id)).filter(Boolean)};
+    },latestTurn:params=>{
+      assert.equal(params.threadId,THREAD_ID);
+      assert.equal(params.itemsView,'full');
+      assert.equal(params.limit,1);
+      return savedCompact();
+    }});
+    status.type='active';
+    r.hook.setAutoCompact(true,threshold);
+    turn(r,TURN_ID);
+    for(let i=1;i<=3;i++) {
+      const item={type:'webSearch',id:'s'+i};
+      notify(r,'item/started',{turnId:TURN_ID,item});
+      items.set(item.id,{turnId:TURN_ID,item,completedAtMs:100+i});
+    }
+    usageUpdate(r,1);
+    await r.advance(1000);
+    notify(r,'item/completed',{turnId:TURN_ID,item:items.get('s1').item});
+    const cmd={type:'commandExecution',id:'cmd',status:'inProgress'};
+    notify(r,'item/started',{turnId:TURN_ID,item:cmd});
+    items.set('cmd',{turnId:TURN_ID,item:{...cmd,status:'completed'},completedAtMs:500});
+    for(let i=2;i<threshold-3;i++) usageUpdate(r,i);
+    await r.advance(1000);
+    assert.equal(compactions(r).length,0,'阈值前不应压缩');
+    usageUpdate(r,threshold-3);
+    await r.advance(1500);
+    assert.equal(compactions(r).length,1,threshold+' 轮应在上限提示之前压缩，不能永久判忙');
+    assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],threshold,'补查的搜索和晚到的完成通知只计一次');
+    turn(r,TURN_ID,'interrupted');
+    status.type='idle';
+    sparseSummary(r);
+    turn(r,'summary','completed');
+    await r.advance(3000);
+    assert.equal(r.starts().length,1,'确认空列表对应的压缩回合后只续跑一次');
+    assert.equal(r.starts()[0].request.params.input.length,0);
+    assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],undefined);
+    turn(r,'next');
+    usageUpdate(r,102,'next');
+    await r.advance(3000);
+    assert.equal(compactions(r).length,1,'续跑后不能沿用旧的 100 轮');
+  }
+  console.log('ok  (仅有开始通知时，补查工具和搜索，在 95/99 轮压缩并续跑)');
+}
+
+async function testDesktopConfirmation() {
+  for (const variant of ['上限','无开始项','错回合','无压缩项','失败','用户输入','新回合','关停','查询失败','晚到','正常结束']) {
+    let reads=0;
+    const r=createRuntime({chunked:false,responseDelay:80,threadStatus:{type:'idle'},latestTurn:()=>{
+      reads++;
+      if(variant==='查询失败') return null;
+      const result=savedCompact(), t=result.data[0];
+      if(variant==='错回合') t.id='older';
+      if(variant==='无压缩项'||(variant==='晚到'&&reads===1)) t.items=[];
+      if(variant==='失败') t.status='failed';
+      if(variant==='用户输入') t.items.push({type:'userMessage',id:'user'});
+      return result;
+    }});
+    r.hook.setAutoCompact(true,1);
+    turn(r,TURN_ID);
+    usageUpdate(r,1);
+    if(variant==='正常结束') turn(r,TURN_ID,'completed');
+    else turn(r,TURN_ID,'failed',{error:limitError});
+    await r.advance(800);
+    assert.equal(compactions(r).length,1);
+    if(variant==='无开始项') {
+      turn(r,'summary');
+      turn(r,'summary','completed');
+    } else sparseSummary(r);
+    if(variant==='新回合') newTurn(r);
+    if(variant==='关停') r.hook.setAutoCompact(false);
+    await r.advance(20000);
+    const success=['上限','无开始项','晚到'].includes(variant);
+    assert.equal(r.starts().length,success?1:0,variant+'的续跑保护');
+    assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],success||variant==='正常结束'?undefined:1,
+      variant+'只能在确认对应压缩成功后清零');
+    assert.ok(reads<=3,'历史补查必须有次数上限');
+  }
+  console.log('ok  (上限兜底、延迟落盘、正常完成、错误结果与用户介入保护)');
+}
+
+async function testCompactRechecks() {
+  const tool = {turnId:TURN_ID, item:{id:'cmd',type:'commandExecution'}};
+  for (const variant of ['未结束','仍在运行','其他回合','其他编号','用户停止','等待输入','已结束']) {
+    let reads=0;
+    const r=createRuntime({responseDelay:80,threadStatus:{type:'active'},readItems:()=>{
+      reads++;
+      const item={...tool.item,status:variant==='仍在运行'?'inProgress':'completed'};
+      if(variant==='其他编号') item.id='another';
+      return {data:[{turnId:variant==='其他回合'?'another':TURN_ID,item,
+        completedAtMs:reads===1||variant==='未结束'?null:1234}]};
+    }});
+    r.hook.setAutoCompact(true,1);
+    turn(r,TURN_ID);
+    notify(r,'item/started',tool);
+    usageUpdate(r,1);
+    await r.advance(280);
+    if(variant==='用户停止') turn(r,TURN_ID,'interrupted');
+    if(variant==='等待输入') notify(r,'thread/status/changed',{status:{type:'active',activeFlags:['waitingOnUserInput']}});
+    await r.advance(30000);
+    assert.equal(compactions(r).length,variant==='已结束'?1:0,variant+'时核对工具完成情况');
+    assert.ok(reads>0&&reads<=5,'工具状态只补查有限次');
+  }
+  const race=createRuntime({chunked:false,latestTurn:savedCompact});
+  race.hook.setAutoCompact(true,1);
+  turn(race,TURN_ID);
+  usageUpdate(race,1);
+  await race.advance(500);
+  turn(race,TURN_ID,'failed',{error:limitError});
+  sparseSummary(race);
+  await race.advance(5000);
+  assert.equal(compactions(race).length,1,'阈值请求发出后才收到上限错误不能重复压缩');
+  assert.equal(race.starts().length,1,'上限失败不能当作原任务已正常完成');
+
+  const stored=new Map([[require('./codex-retry-hook.js').AUTO_COMPACT_KEY,
+    JSON.stringify({enabled:true,rounds:95,counts:{[THREAD_ID]:101}})]]);
+  const history=[
+    {type:'session_meta',payload:{id:THREAD_ID}},
+    {type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{total_tokens:10100}}}},
+    {type:'compacted',payload:{}},
+    {type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{total_tokens:10100}}}},
+  ].map(e=>JSON.stringify(e)).join('\n');
+  const upgraded=createRuntime({stored,history,chunked:false});
+  turn(upgraded,TURN_ID);
+  usageUpdate(upgraded,101);
+  await upgraded.advance(1000);
+  assert.equal(upgraded.hook.autoCompactStatus().counts[THREAD_ID],undefined,'升级后重新上报的压缩用量不能算作新进展');
+  usageUpdate(upgraded,102);
+  await upgraded.advance(1000);
+  assert.equal(upgraded.hook.autoCompactStatus().counts[THREAD_ID],1);
+  assert.equal(compactions(upgraded).length,0,'不能因旧版遗留 101 轮再次压缩');
+  console.log('ok  (补查期间中止、等待输入、上限并发与升级恢复)');
+}
+
+async function testCompactEventOrder() {
+  // 用量先到时，新工具会取消之前的检查。即使工具执行数秒且没有完成通知，也应在结束后再检查。
+  for (const threshold of [95,99]) {
+    const cmd = {turnId:TURN_ID,item:{type:'commandExecution',id:'cmd'}};
+    let finished = false;
+    const r = createRuntime({threadStatus:{type:'active'},readItems:()=>({data:[{
+      ...cmd, completedAtMs:finished ? 3456 : null,
+    }]})});
+    r.hook.setAutoCompact(true,threshold);
+    turn(r,TURN_ID);
+    for (let n=1;n<=threshold;n++) usageUpdate(r,n);
+    notify(r,'item/started',cmd);
+    await r.advance(2500);
+    assert.equal(compactions(r).length,0,'查询时命令仍在执行，不得压缩');
+    finished = true;
+    await r.advance(4000);
+    assert.equal(compactions(r).length,1,threshold+' 轮用量先到、命令后开始且未通知完成时也应压缩');
+  }
+  console.log('ok  (用量先于工具开始、工具延迟结束且缺失完成通知)');
+}
+
+async function testCompactUserInput() {
+  for (const phase of ['started','completed']) {
+    const r = createRuntime({chunked:false,threadStatus:{type:'idle'}});
+    await hitLimit(r);
+    const user = {id:'new-message',type:'userMessage'};
+    const compact = {id:'compact',type:'contextCompaction'};
+    turn(r,'summary','inProgress',{items:phase==='started'?[user]:[]});
+    markCompact(r,'item/completed');
+    turn(r,'summary','completed',{items:phase==='completed'?[user,compact]:[compact]});
+    await r.advance(4000);
+    assert.equal(r.starts().length,0,phase+' 通知里已有用户输入时不能再续跑');
+  }
+  console.log('ok  (回合通知中包含用户输入时取消续跑)');
+}
+
+async function testStaleCompactCount() {
+  const {AUTO_COMPACT_KEY} = require('./codex-retry-hook.js');
+  for (const variant of ['已压缩','普通任务','压缩失败','无记录','已开始新任务','关闭','未触顶']) {
+    const count = variant==='未触顶' ? 94 : 101;
+    const stored = new Map([[AUTO_COMPACT_KEY,JSON.stringify({
+      enabled:true,rounds:95,counts:{[THREAD_ID]:count,[SECOND_THREAD]:12},
+    })]]);
+    let reads=0;
+    const r=createRuntime({stored,chunked:false,responseDelay:100,latestTurn:params=>{
+      assert.equal(params.threadId,THREAD_ID);
+      reads++;
+      if (variant==='无记录') return null;
+      const result=savedCompact();
+      if (variant==='普通任务') result.data[0].items=[{type:'agentMessage'}];
+      if (variant==='压缩失败') result.data[0].status='failed';
+      return result;
+    }});
+    await r.advance(20);
+    if (variant==='已开始新任务') turn(r,TURN_ID);
+    if (variant==='关闭') r.hook.setAutoCompact(false);
+    await r.advance(3000);
+    assert.equal(reads,variant==='未触顶'?0:1,'启动时只核实触顶的旧计数，且只查询一次');
+    const counts=JSON.parse(stored.get(AUTO_COMPACT_KEY)).counts;
+    assert.equal(counts[THREAD_ID],variant==='已压缩'?undefined:count,variant+'的旧计数处理');
+    assert.equal(counts[SECOND_THREAD],12);
+    assert.equal(compactions(r).length+r.starts().length,0,'启动时不能压缩或续跑以前的任务');
+  }
+  console.log('ok  (升级时只清理已确认成功压缩的触顶计数，不启动历史任务)');
+}
+
+// 原生压缩和后续请求共用工作回合。压缩时可能重报旧用量和摘要用量。
+function nativeItem(id) {
+  return {turnId:TURN_ID, item:{type:'contextCompaction',id}};
+}
+async function testNativeCompact() {
+  for (const sparse of [false,true]) {
+    const saved=new Map();
+    const r=createRuntime({chunked:false,responseDelay:80,threadStatus:{type:'active'},
+      readItems:({threadId,turnId,itemIds})=>{
+        assert.equal(threadId,THREAD_ID);
+        assert.equal(turnId,TURN_ID);
+        return {data:itemIds.map(id=>saved.get(id)).filter(Boolean)};
+      }});
+    r.hook.setAutoCompact(true,3);
+    turn(r,TURN_ID);
+    usageUpdate(r,1);
+    usageUpdate(r,2);
+    usageUpdate(r,3);
+    const items=[];
+    for(const n of [3,6]) {
+      const event=nativeItem('native-'+n);
+      items.push(event.item);
+      notify(r,'item/started',event);
+      usageUpdate(r,n);
+      await r.advance(20000);
+      assert.equal(compactions(r).length,0,'原生压缩优先于排队中的阈值压缩');
+      usageUpdate(r,n+1);
+      usageUpdate(r,n+1);
+      saved.set(event.item.id,{...event,completedAtMs:1000+n});
+      if (!sparse) notify(r,'item/completed',event);
+      usageUpdate(r,n+2);
+      usageUpdate(r,n+3);
+      await r.advance(3500);
+      assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],2,'同一回合压缩后应只计两次新请求');
+      notify(r,'item/completed',event);
+      notify(r,'thread/compacted',{turnId:TURN_ID});
+      assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],2,'迟到的重复通知不能清除新进展');
+    }
+    turn(r,TURN_ID,'completed',{items:sparse?[]:[{type:'userMessage',id:'u'},...items]});
+    await r.advance(3000);
+    assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],2,'回合结束列表中的历史压缩项不能再次清零');
+    assert.equal(compactions(r).length+r.starts().length,0,'原生压缩自行继续，脚本不能重复启动');
+  }
+  console.log('ok  (原生压缩优先、同回合连续压缩、缺失完成通知和延迟回包)');
+}
+
+async function testNativeFallback() {
+  for (const variant of ['阈值','上限','缺失完成通知后上限','停止','禁用','新回合','错误编号','等待审批']) {
+    const status={type:'active'};
+    const event=nativeItem('auto');
+    const r=createRuntime({chunked:false,responseDelay:100,threadStatus:status,
+      readItems:()=>({data:[{...event,completedAtMs:123,
+        item:variant==='错误编号'?nativeItem('old').item:event.item}]})});
+    r.hook.setAutoCompact(true,2);
+    turn(r,TURN_ID);
+    usageUpdate(r,1);
+    notify(r,'item/started',event);
+    usageUpdate(r,2);
+    await r.advance(300);
+    if (variant==='停止') turn(r,TURN_ID,'interrupted');
+    if (variant==='禁用') r.hook.setAutoCompact(false);
+    if (variant==='新回合') newTurn(r);
+    if (variant==='等待审批') notify(r,'thread/status/changed',{status:{type:'active',activeFlags:['waitingOnApproval']}});
+    if (variant==='阈值'||variant==='上限') notify(r,'item/completed',event);
+    usageUpdate(r,3);
+    if (variant.endsWith('上限')) {
+      status.type='systemError';
+      notify(r,'error',{turnId:TURN_ID,error:limitError,willRetry:false});
+      turn(r,TURN_ID,'failed',{error:limitError});
+    } else usageUpdate(r,4);
+    await r.advance(20000);
+    const expected=variant==='阈值'||variant.endsWith('上限');
+    assert.equal(compactions(r).length,expected?1:0,'原生压缩后的保护与兜底 '+variant);
+    if (expected) {
+      if (variant==='阈值') turn(r,TURN_ID,'interrupted');
+      status.type='idle';
+      finishCompact(r);
+      await r.advance(3000);
+      assert.equal(r.starts().length,1,'脚本兜底成功后只接续一次');
+    }
+  }
+  console.log('ok  (原生压缩后重新达到阈值、上限兜底、审批和用户干预保护)');
+}
+
+async function testEarlyNativeCompact() {
+  for (const variant of ['首项压缩','只有旧通知','历史项与上限同时到达','手动压缩失败']) {
+    const status={type:'active'};
+    const r=createRuntime({chunked:false,threadStatus:status});
+    r.hook.setAutoCompact(true,2);
+    turn(r,'old');
+    usageUpdate(r,1,'old');
+    turn(r,'old','completed');
+    turn(r,TURN_ID);
+    if (variant==='历史项与上限同时到达') {
+      status.type='systemError';
+      turn(r,TURN_ID,'failed',{error:limitError,items:[nativeItem('early').item]});
+    } else {
+      if (variant==='只有旧通知') {
+        usageUpdate(r,2);
+        notify(r,'thread/compacted',{turnId:TURN_ID});
+      } else {
+        markCompact(r,'item/started',TURN_ID);
+        usageUpdate(r,2);
+        markCompact(r,'item/completed',TURN_ID);
+      }
+      if (variant==='手动压缩失败') {
+        turn(r,TURN_ID,'failed');
+        await r.advance(4000);
+        assert.equal(r.hook.autoCompactStatus().counts[THREAD_ID],1,'独立压缩回合失败时保留计数');
+        assert.equal(r.starts().length+compactions(r).length,0);
+        continue;
+      }
+      usageUpdate(r,3);
+      usageUpdate(r,4);
+    }
+    await r.advance(3000);
+    assert.equal(compactions(r).length,1,variant+'后仍应启用后两层保护');
+    assert.equal(r.starts().length,0);
+  }
+  console.log('ok  (首项压缩、旧版完成通知和带历史压缩项的上限错误)');
+}
+
 async function main() {
   testStringReferences();
+  await testEarlyNativeCompact();
+  await testNativeCompact();
+  await testNativeFallback();
+  await testStaleCompactCount();
+  await testCompactEventOrder();
+  await testCompactUserInput();
+  await testCompactRechecks();
+  await testDesktopConfirmation();
+  await testDesktopCompaction();
   await testCompactResume();
   await testCompactProgress();
   await testAutoCompact();

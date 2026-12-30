@@ -310,7 +310,7 @@
   // 只保留最近一次成功压缩后的累计值和搜索编号，不把消息写入本地存储。
   function compactHistory(text, threadId) {
     const totals = new Set(), searches = new Set();
-    let matched = false, last = 0;
+    let matched = false, last = 0, baseline = 0;
     for (const line of text.split("\n")) {
       if (!/"type"\s*:\s*"(?:session_meta|event_msg|compacted)"/.test(line.slice(0, 160))) continue;
       let event;
@@ -320,6 +320,7 @@
         if (p?.id !== threadId) return null;
         matched = true;
       } else if (event.type === "compacted") {
+        baseline = last;
         totals.clear();
         searches.clear();
       } else if (p?.type === "token_count") {
@@ -330,7 +331,7 @@
         searches.add(p.item.id);
       }
     }
-    return matched ? { totals, searches, last } : null;
+    return matched ? { totals, searches, last, baseline } : null;
   }
 
   // 純函式：留最近的、丟過期的、超量就砍舊的
@@ -362,7 +363,7 @@
     attempts: 3, // 同一筆錯誤最多試幾次救援
   };
 
-  const HOOK_VERSION = "2026-12-28.codex-26.1218-v5";
+  const HOOK_VERSION = "2026-12-30.codex-26.1218-v7";
   /* USAGE_BAR_MODULE */
   const HOST_CHUNK_MARKER = "codex-host-chunked-message-v1";
 
@@ -754,7 +755,22 @@
     return Array.isArray(params.turn?.items) &&
       params.turn.items.some(item => item?.type === "contextCompaction");
   }
-  // 每个会话单独跟踪工作回合和压缩回合。压缩请求只返回 {}，实际完成靠通知确认。
+  function hasUserInput(params) {
+    return params.item?.type === "userMessage" || (Array.isArray(params.turn?.items) &&
+      params.turn.items.some(item => item?.type === "userMessage"));
+  }
+  function isCompletedCompact(turn) {
+    return turn?.status === "completed" && !turn.error && isContextCompaction({turn}) &&
+      !hasUserInput({turn});
+  }
+  async function readLatestTurn(tid) {
+    const page = await rpc("thread/turns/list", {
+      threadId:tid, sortDirection:"desc", limit:1, itemsView:"full", deferImages:true,
+      deferOutput:{commandExecution:true, mcpToolCall:true},
+    });
+    return page?.data?.[0];
+  }
+  // 每个会话单独跟踪工作回合和压缩回合。压缩请求只返回 {}，需另行确认结果。
   const progress = new Map();
   const jobs = new Map();
   const waitingForProgress = new Set();
@@ -767,6 +783,7 @@
   }
   function clearCompactWork() {
     for (const tid of jobs.keys()) cancelJob(tid);
+    for (const state of progress.values()) clearTimeout(state.native?.timer);
     progress.clear();
     waitingForProgress.clear();
   }
@@ -775,10 +792,25 @@
     else autoCompactCounts.delete(tid);
     saveAutoCompactState();
   }
+  // 旧脚本可能在触顶压缩后仍保存 100 轮以上。仅校正仍未活动的会话，不补发请求。
+  async function reconcileCompactCounts() {
+    for (const [tid, count] of autoCompactCounts) {
+      if (stopped || !autoCompactSettings.enabled) return;
+      if (count < 100 || progress.has(tid)) continue;
+      const turn = await readLatestTurn(tid);
+      if (stopped || !autoCompactSettings.enabled) return;
+      if (!progress.has(tid) && autoCompactCount(tid) === count && turn?.id && isCompletedCompact(turn)) {
+        saveCount(tid, 0);
+        note("已核实上次压缩，清除遗留轮数 " + tid.slice(0, 8));
+      }
+    }
+  }
   function newProgress(tid, id, previous) {
+    clearTimeout(previous?.native?.timer);
     const state = {
       id, last: previous?.last || 0, restored: previous?.restored && !previous.restoring,
-      searches: previous?.searches || new Set(), busy: new Set(), totals: new Set(),
+      searches: previous?.searches || new Set(), busy: new Map(), totals: new Set(),
+      nativeIds: new Set(),
     };
     progress.set(tid, state);
     return state;
@@ -800,7 +832,8 @@
       if (!current() || !file?.dataBase64 || file.dataBase64.length > RECOVER.maxBytes) return;
       const history = compactHistory(decodeBase64Text(file.dataBase64), tid);
       if (!history) return;
-      for (const n of state.totals) history.totals.add(n);
+      // 重新载入窗口后，第一次通知可能只是上次压缩的累计用量。
+      for (const n of state.totals) if (n > history.baseline) history.totals.add(n);
       for (const id of history.searches) state.searches.add(id);
       state.last = Math.max(state.last, history.last);
       saveCount(tid, history.totals.size + state.searches.size);
@@ -815,14 +848,14 @@
   }
 
   function scheduleCompact(tid, state, limit = false) {
-    if (jobs.has(tid) || state.compacting || state.failed || state.busy.size || state.blocked) return;
+    if (jobs.has(tid) || state.compacting || state.native || state.failed || state.blocked) return;
     if (!limit && (autoCompactCount(tid) < autoCompactSettings.rounds ||
         (!state.done && (state.restoring || state.final || !backgroundSend)))) return;
     if (limit && waitingForProgress.has(tid)) {
       note("续跑后未见新进展又达到上限，停止重复压缩 " + tid.slice(0, 8));
       return;
     }
-    const job = { source: state, limit, resume: limit || !state.done };
+    const job = { source: state, limit, resume: limit || !state.done, rechecks: 0 };
     jobs.set(tid, job);
     job.timer = setTimeout(() => {
       if (jobs.get(tid) !== job) return;
@@ -840,6 +873,32 @@
     }, 250);
   }
 
+  // 桌面窗口不一定转发 item/completed。只在达到阈值时按编号核实，
+  // 未落盘、仍在运行、属于其他回合的项都不能解除忙碌状态。
+  async function readItems(tid, turnId, itemIds) {
+    const result = await rpc("thread/items/read", {
+      threadId:tid, turnId, itemIds, deferImages:true,
+      deferOutput:{commandExecution:true, mcpToolCall:true},
+    });
+    return Array.isArray(result?.data) ? result.data : [];
+  }
+  async function checkBusyItems(tid, job) {
+    const state = job.source;
+    const ids = [...state.busy.keys()];
+    for (let i = 0; i < ids.length; i += 100) {
+      const itemIds = ids.slice(i, i + 100);
+      const records = await readItems(tid, state.id, itemIds);
+      if (jobs.get(tid) !== job) return;
+      for (const record of records) {
+        const {turnId, item, completedAtMs} = record || {};
+        if (turnId !== state.id || !item?.id || !itemIds.includes(item.id) ||
+            state.busy.get(item.id) !== item.type || !Number.isSafeInteger(completedAtMs) ||
+            item.status === "inProgress") continue;
+        state.busy.delete(item.id);
+      }
+    }
+  }
+
   async function startCompact(tid, job) {
     const state = job.source;
     const current = () => jobs.get(tid) === job;
@@ -853,6 +912,21 @@
       note("自动压缩未确认，请手动执行 /compact " + tid.slice(0, 8));
     }
     try {
+      if (state.busy.size) {
+        await checkBusyItems(tid, job);
+        if (!current()) return;
+        if (state.busy.size) {
+          // 工具可能刚刚开始，且结束时没有通知。逐次延长间隔，仍未结束则等下次进展。
+          if (job.rechecks < 4) {
+            const delay = 750 * 2 ** job.rechecks++;
+            job.timer = setTimeout(() => startCompact(tid, job), delay);
+          } else {
+            note("达到压缩阈值，仍有工具未确认结束 " + tid.slice(0, 8));
+            cancelJob(tid);
+          }
+          return;
+        }
+      }
       const info = await readThread(tid);
       if (!current()) return;
       if (!info) return fail();
@@ -895,6 +969,90 @@
     }, 350);
   }
 
+  // turn/completed 在桌面版可能只含空的 items，默认摘要也会省略压缩项。
+  // 仅核对最新一回合，避免误用之前的手动压缩，或覆盖用户已经开始的新工作。
+  async function confirmCompact(tid, state, job, attempt = 0) {
+    const current = () => progress.get(tid) === state && jobs.get(tid) === job && !stopped;
+    if (!current()) return;
+    if (!state.compacted) {
+      const turn = await readLatestTurn(tid);
+      if (!current()) return;
+      if (state.id && turn?.id === state.id && isCompletedCompact(turn)) {
+        state.compacted = true;
+      } else if (attempt < 2 && (!turn || (turn.id === state.id &&
+          !turn.error && (turn.status === "inProgress" ||
+            (turn.status === "completed" && !turn.items?.length))))) {
+        setTimeout(() => confirmCompact(tid, state, job, attempt + 1), 350 * (attempt + 1));
+        return;
+      } else {
+        if (job) cancelJob(tid);
+        note("未确认压缩成功，不续跑 " + tid.slice(0, 8));
+        return;
+      }
+    }
+    state.searches.clear();
+    state.totals.clear();
+    state.restored = true;
+    state.restoring = false;
+    saveCount(tid, 0);
+    if (job?.sent && job.candidate === state.id) finishCompact(tid, job);
+  }
+
+  // 原生自动压缩发生在工作回合内部。完成后 Codex 自行继续，不发 turn/start。
+  // 等待补查时，把摘要之后的新请求记在本次压缩名下，避免迟到的确认清掉它们。
+  function finishNative(tid, state) {
+    const pending = state.native;
+    clearTimeout(pending.timer);
+    // 首项就压缩时，也可能是用户的独立 /compact。等到恢复工作或回合成功再清零。
+    if (!state.working && !state.counted && !state.busy.size && !state.done &&
+        !pending.totals.size && !pending.searches.size) {
+      pending.confirmed = true;
+      return;
+    }
+    state.native = null;
+    state.searches = pending.searches;
+    state.totals = pending.totals;
+    state.restored = state.counted = true;
+    state.restoring = false;
+    saveCount(tid, state.totals.size + state.searches.size);
+    note("已确认回合内原生压缩，继续计数 " + tid.slice(0, 8));
+    scheduleCompact(tid, state);
+  }
+
+  function checkNative(tid, state, attempt = 0) {
+    const pending = state.native;
+    if (pending.confirmed || pending.timer != null || pending.reading) return;
+    const current = () => progress.get(tid) === state && state.native === pending && !stopped;
+    pending.timer = setTimeout(async () => {
+      if (!current()) return;
+      pending.timer = null;
+      pending.reading = true;
+      const rows = await readItems(tid, state.id, [pending.id]);
+      if (!current()) return;
+      pending.reading = false;
+      if (rows.some(row => row?.turnId === state.id && row.item?.id === pending.id &&
+          row.item.type === "contextCompaction" && Number.isSafeInteger(row.completedAtMs) &&
+          row.item.status !== "inProgress")) {
+        finishNative(tid, state);
+      } else if (attempt < 2) {
+        checkNative(tid, state, attempt + 1);
+      }
+    }, 250 * 2 ** attempt);
+  }
+
+  function onNativeItem(tid, state, item, completed) {
+    if (state.native?.id !== item.id) {
+      if (state.nativeIds.has(item.id)) return;
+      state.nativeIds.add(item.id);
+      if (!jobs.get(tid)?.sent) cancelJob(tid);
+      clearTimeout(state.native?.timer);
+      state.restoring = false;
+      state.native = {id:item.id, searches:new Set(), totals:new Set()};
+    }
+    if (completed) finishNative(tid, state);
+    else checkNative(tid, state);
+  }
+
   function onCompactEvent(method, p) {
     const tid = p.threadId;
     if (!tid || !autoCompactSettings.enabled || stopped) return;
@@ -911,19 +1069,47 @@
     }
     if (method === "turn/started") {
       if (state?.id === id) return;
-      // 原生压缩会创建一个新回合。只有随后确实出现压缩项，才认定是本次请求。
-      if (job?.sent && !job.candidate && !job.completed) job.candidate = id;
+      // 脚本请求的独立压缩会创建新回合，需进一步确认压缩项。
+      const userInput = hasUserInput(p);
+      if (userInput) waitingForProgress.delete(tid);
+      if (job?.sent && !job.candidate && !job.completed && !userInput) job.candidate = id;
       else cancelJob(tid);
-      newProgress(tid, id, state);
+      newProgress(tid, id, state).working = userInput;
       return;
     }
     if (job?.sent && job.source.id === id && method === "turn/completed") {
       // 运行中触发时，原回合先被原生服务中断。若它已经自行完成，不需要续跑。
-      if (p.turn.status !== "interrupted" && !job.limit) job.resume = false;
+      if (p.turn.status !== "interrupted" && !job.limit && !isSessionTurnLimitError(p.turn.error))
+        job.resume = false;
       job.source.done = true;
       return;
     }
-    if (method === "thread/compacted" || isContextCompaction(p)) {
+    const error = method === "error" ? p.error : p.turn?.error;
+    const limit = error && !p.willRetry && isSessionTurnLimitError(error);
+    const candidate = job?.sent && job.candidate === id;
+    if (!state && id && p.item?.type === "contextCompaction" && !job) state = newProgress(tid, id);
+    if (state && state.id === id && !state.done && !state.compacting &&
+        !candidate && !(job?.sent && job.source.id !== id)) {
+      if (p.item?.type === "contextCompaction" && p.item.id) {
+        onNativeItem(tid, state, p.item, method === "item/completed");
+        return;
+      }
+      if (method === "thread/compacted") {
+        // 旧通知没有压缩项编号，不能把上一次的迟到通知当成新压缩的成功凭据。
+        if (!state.nativeIds.size) onNativeItem(tid, state, {id:"legacy"}, true);
+        else if (state.native) checkNative(tid, state);
+        return;
+      }
+      if (state.native?.confirmed && ((method === "thread/tokenUsage/updated" &&
+          compactTotal(p.tokenUsage?.total) > state.last) || (method === "item/started" && p.item))) {
+        state.working = true;
+        finishNative(tid, state);
+      }
+    }
+    // 回合详情会重复列出先前已处理的压缩项，此时仍按正常工作回合结束。
+    const workSummary = method === "turn/completed" && !candidate && (limit ||
+      (state?.id === id && state?.nativeIds.size));
+    if (method === "thread/compacted" || (!workSummary && isContextCompaction(p))) {
       if (state && id && state.id !== id && (!job?.sent || (job.candidate && job.candidate !== id))) return;
       if (!state || (id && state.id !== id)) state = newProgress(tid, id, state);
       if (state.done) return;
@@ -940,18 +1126,14 @@
       if (method === "thread/tokenUsage/updated") {
         state.last = Math.max(state.last, compactTotal(p.tokenUsage?.total));
       }
-      if (p.item?.type === "userMessage") {
+      if (hasUserInput(p)) {
         cancelJob(tid);
         waitingForProgress.delete(tid);
+        if (method === "turn/completed") state.done = true;
       } else if (method === "turn/completed" && !state.done) {
         state.done = true;
-        if (state.compacted && p.turn.status === "completed" && !p.turn.error) {
-          state.searches.clear();
-          state.totals.clear();
-          state.restored = true;
-          state.restoring = false;
-          saveCount(tid, 0);
-          if (job?.sent && job.candidate === id) finishCompact(tid, job);
+        if (p.turn.status === "completed" && !p.turn.error) {
+          confirmCompact(tid, state, job);
         } else if (job) {
           cancelJob(tid);
           note("未确认压缩成功，不续跑 " + tid.slice(0, 8));
@@ -959,8 +1141,12 @@
       }
       return;
     }
-    const error = method === "error" ? p.error : p.turn?.error;
-    if (error && !p.willRetry && isSessionTurnLimitError(error)) {
+    if (state.native && ((error && !p.willRetry) ||
+        (method === "turn/completed" && p.turn.status !== "completed"))) {
+      clearTimeout(state.native.timer);
+      state.native = null;
+    }
+    if (limit) {
       if (state.done && !state.limit) return;
       state.limit = state.done = true;
       state.busy.clear();
@@ -986,6 +1172,13 @@
       if (p.turn.status !== "completed" || p.turn.error) return;
       state.busy.clear();
       state.blocked = false;
+      if (state.native) {
+        const listed = p.turn.items?.some(item => item?.type === "contextCompaction" &&
+          item.id === state.native.id);
+        if (state.native.confirmed || listed) finishNative(tid, state);
+        else checkNative(tid, state);
+        return;
+      }
       if (!state.counted) saveCount(tid, autoCompactCount(tid) + 1);
       scheduleCompact(tid, state);
       return;
@@ -995,6 +1188,13 @@
       const total = compactTotal(p.tokenUsage?.total);
       if (total <= state.last) return;
       state.last = total;
+      if (state.native) {
+        // 实测摘要占一次累计用量增长，后续增长才属于新的工作请求。
+        if (state.native.summarySeen) state.native.totals.add(total);
+        state.native.summarySeen = true;
+        checkNative(tid, state);
+        return;
+      }
       state.totals.add(total);
       // 明显存在旧用量时才回填，读取期间实时事件按累计值合并。
       if (!state.restored) {
@@ -1005,6 +1205,7 @@
       const item = p.item;
       if (!item) return;
       if (item.type === "userMessage") {
+        state.working = true;
         waitingForProgress.delete(tid);
         cancelJob(tid);
         return;
@@ -1017,13 +1218,21 @@
       if (!item.id || !["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
           "collabAgentToolCall", "imageGeneration", "webSearch", "sleep"].includes(item.type)) return;
       if (method === "item/started") {
-        state.busy.add(item.id);
+        state.busy.set(item.id, item.type);
         cancelJob(tid);
-        return;
+      } else {
+        state.busy.delete(item.id);
+        if (job?.rechecks) cancelJob(tid);
       }
-      state.busy.delete(item.id);
+      // 用量可能先于工具开始通知。重排检查时仍须确认全部工具结束。
       if (item.type !== "webSearch" || state.searches.has(item.id)) {
         if (state.counted) scheduleCompact(tid, state);
+        return;
+      }
+      // 搜索在开始时计数，只有完成通知时也只计一次。
+      if (state.native) {
+        state.native.searches.add(item.id);
+        checkNative(tid, state);
         return;
       }
       state.searches.add(item.id);
@@ -1540,4 +1749,5 @@
       templates.size +
       " 筆模板",
   );
+  setTimeout(reconcileCompactCounts, 0);
 })();
